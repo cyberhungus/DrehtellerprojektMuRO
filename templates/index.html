@@ -1,248 +1,65 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <title>DO Messedisplay</title>
+    <title>BG Bau Messedisplay</title>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
-    <meta property="og:title" content="DO Messedisplay">
-    <meta property="og:type" content="website">
-    <meta property="og:url" content="https://threejs.org/examples/webgl_loader_obj.html">
-    <meta property="og:image" content="https://threejs.org/examples/screenshots/webgl_loader_obj.jpg">
     <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='images/DO_icon.ico') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
-
-    <!-- Scoped styles for the debug-overlay rotate buttons — kept inline here rather than
-         added to style.css, since that file's existing rules aren't visible from this
-         template alone and this avoids any risk of clashing with them. -->
-    <style>
-        .rotate-controls {
-            display: flex;
-            gap: 8px;
-            margin-top: 4px;
-        }
-
-        .rotate-btn {
-            flex: 1;
-            padding: 6px 12px;
-            font-size: 13px;
-            font-family: inherit;
-            color: #f0f0f0;
-            background: rgba(255, 255, 255, 0.08);
-            border: 1px solid rgba(255, 255, 255, 0.25);
-            border-radius: 6px;
-            cursor: pointer;
-            transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
-        }
-
-        .rotate-btn:hover {
-            background: rgba(255, 255, 255, 0.16);
-            border-color: rgba(255, 255, 255, 0.4);
-        }
-
-        .rotate-btn:active {
-            background: rgba(255, 255, 255, 0.24);
-            transform: scale(0.97);
-        }
-    </style>
-
 </head>
 
 <body>
+
 <!-- Loading overlay -->
 <div id="loading-overlay">
     <div id="loading-content">
-        <div id="loading-title">Loading Models…</div>
-        <div id="loading-current-file">—</div>
-        <div id="loading-bar-track">
-            <div id="loading-bar-fill"></div>
-        </div>
+        <div id="loading-title">Loading…</div>
+        <div id="loading-bar-track"><div id="loading-bar-fill"></div></div>
         <div id="loading-progress-text">0%</div>
-        <div id="loading-overall-text">Model 0 / 6</div>
     </div>
 </div>
 
-<!-- HTML -->
+<div id="app">
 
-<img src="{{ url_for('static', filename='images/DO_logo_cropped.png') }}"
-     alt="Logo"
-     class="logo-image"
-     style="cursor: pointer;">
+    <!-- White header strip with the logo placeholder (click = back to step 0).
+         Swap the inner text for an <img> once the real logo exists. -->
+    <header id="header">
+        <button id="logo-placeholder" type="button" aria-label="Back to start">LOGO</button>
+    </header>
 
+    <!-- Grey 3D stage -->
+    <main id="stage">
+        <!-- 1–2 step buttons, filled by main.js -->
+        <div id="step-actions"></div>
+        <!-- hotspot markers, filled by main.js -->
+        <div id="hotspot-layer"></div>
+    </main>
 
-
-<!-- Screensaver overlay -->
-<div id="screensaver">
-    <img id="screensaver-image" src="{{ url_for('static', filename='images/screensaver-2.png') }}" alt="">
-</div>
-<button id="drawer-toggle">
-<span class="drawer-toggle-icon">
-  <span></span><span></span><span></span><span></span>
-  <span></span><span></span><span></span><span></span>
-</span>
-  <span class="drawer-toggle-label">Modularity</span>
-</button>
-
-
-<!-- Status text, top right -->
-<div id="status-text"></div>
-
-<!-- Camera/serial connection warning, bottom-left, dismissable -->
-<div id="connection-warning">
-    <span id="connection-warning-text"></span>
-    <button id="connection-warning-dismiss" aria-label="Dismiss">&times;</button>
-</div>
-
-<!-- Opaque cover used to hide the instant model-swap underneath -->
-<div id="model-switch-overlay"></div>
-
-<!-- Model visibility toggle buttons — now a sliding drawer -->
-<div id="toggle-bar">
-    <button class="model-toggle-btn" data-index="0">
-        <img class="model-toggle-icon" src="{{ url_for('static', filename='images/icons/boat-placeholder.png') }}" alt="">
-        <span class="model-toggle-label">Model 1</span>
-    </button>
-    <button class="model-toggle-btn" data-index="71">
-        <img class="model-toggle-icon" src="{{ url_for('static', filename='images/icons/boat-placeholder.png') }}" alt="">
-        <span class="model-toggle-label">Model 2</span>
-    </button>
-    <button class="model-toggle-btn" data-index="21">
-        <img class="model-toggle-icon" src="{{ url_for('static', filename='images/icons/boat-placeholder.png') }}" alt="">
-        <span class="model-toggle-label">Model 3</span>
-    </button>
-    <button class="model-toggle-btn" data-index="8">
-        <img class="model-toggle-icon" src="{{ url_for('static', filename='images/icons/boat-placeholder.png') }}" alt="">
-        <span class="model-toggle-label">Model 4</span>
-    </button>
-    <button class="model-toggle-btn" data-index="31">
-        <img class="model-toggle-icon" src="{{ url_for('static', filename='images/icons/boat-placeholder.png') }}" alt="">
-        <span class="model-toggle-label">Model 5</span>
-    </button>
-    <button class="model-toggle-btn" data-index="41">
-        <img class="model-toggle-icon" src="{{ url_for('static', filename='images/icons/boat-placeholder.png') }}" alt="">
-        <span class="model-toggle-label">Model 6</span>
-    </button>
-    <button class="model-toggle-btn" data-index="7">
-        <img class="model-toggle-icon" src="{{ url_for('static', filename='images/icons/boat-placeholder.png') }}" alt="">
-        <span class="model-toggle-label">Model 7</span>
-    </button>
-    <button class="model-toggle-btn" data-index="4">
-        <img class="model-toggle-icon" src="{{ url_for('static', filename='images/icons/boat-placeholder.png') }}" alt="">
-        <span class="model-toggle-label">Model 8</span>
-    </button>
-    <button class="model-toggle-btn" data-index="61">
-        <img class="model-toggle-icon" src="{{ url_for('static', filename='images/icons/boat-placeholder.png') }}" alt="">
-        <span class="model-toggle-label">Model 9</span>
-    </button>
+    <!-- Blue button bar -->
+    <footer id="footer">
+        <button id="btn-prev" class="bar-btn" type="button" aria-label="Previous step">
+            <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <button id="btn-next" class="bar-btn" type="button" aria-label="Next step">
+            <svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>
+        </button>
+        <button id="btn-free" class="bar-btn" type="button" aria-label="Free camera" aria-pressed="false" title="Free camera">
+            <svg viewBox="0 0 24 24">
+                <path d="M3 8a2 2 0 0 1 2-2h2l1.5-2h7L17 6h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+                <circle cx="12" cy="12.5" r="3.5"/>
+            </svg>
+        </button>
+        <div id="brand"></div>
+    </footer>
 </div>
 
-<button id="green-hotspots-toggle" class="green-toggle-btn" aria-label="Toggle green hotspots">
-  ●
-</button>
-
-
-<div id="debug-overlay">
-    <div><strong>Active Model:</strong> <span id="debug-model-name">—</span></div>
-    <div><strong>Camera Position:</strong> <span id="debug-cam-pos">—</span></div>
-    <div><strong>Camera Rotation:</strong> <span id="debug-cam-rot">—</span></div>
-    <div><strong>Model Position:</strong> <span id="debug-model-pos">—</span></div>
-    <div><strong>Model Rotation:</strong> <span id="debug-model-rot">—</span></div>
-        <div class="light-group">
-            <strong>Model Rotation</strong>
-            <div class="rotate-controls">
-                <button type="button" id="rotate-left-btn" class="rotate-btn">⟲ Left</button>
-                <button type="button" id="rotate-right-btn" class="rotate-btn">Right ⟳</button>
-            </div>
-        </div>
-
-    <div id="camera-controls">
-    <strong>Camera Controls</strong>
-        <div class="light-group">
-            <strong>Camera Light</strong>
-            <label>Intensity <input type="range" id="camera-light-intensity" min="0" max="30" step="0.1"> <span class="light-value" id="camera-light-intensity-val">—</span></label>
-        </div>
- <div class="light-group" style="margin-top:8px;">
-    <label>Position X
-        <input type="range" id="cam-pos-x" min="-10" max="10" step="0.01" value="0">
-        <span class="light-value" id="cam-pos-x-val">0.00</span>
-    </label>
-    <label>Position Y
-        <input type="range" id="cam-pos-y" min="-10" max="10" step="0.01" value="0">
-        <span class="light-value" id="cam-pos-y-val">0.00</span>
-    </label>
-</div>
-
-    <!-- Target Y slider -->
-    <!-- Target Y and Target Z sliders -->
-    <div class="light-group">
-        <label>Target Y (Look height)
-            <input type="range" id="cam-target-y" min="-5" max="5" step="0.05" value="0">
-            <span class="light-value" id="cam-target-y-val">0.00</span>
-        </label>
-    <!-- Model Z slider (moves the model) -->
-    <div class="light-group">
-        <label>Model Z (Forward/Back)
-            <input type="range" id="cam-model-z" min="-5" max="5" step="0.05" value="0">
-            <span class="light-value" id="cam-model-z-val">0.00</span>
-        </label>
-    </div>
-</div>
-
-
-
-    <div id="light-controls">
-
-        <div class="light-group">
-            <strong>Ambient Light</strong>
-            <label>Intensity <input type="range" id="ambient-intensity" min="0" max="2" step="0.05"> <span class="light-value" id="ambient-intensity-val">—</span></label>
-            <label>Color <input type="color" id="ambient-color"></label>
-        </div>
-
-        <div class="light-group">
-            <strong>Directional Light</strong>
-            <label>Intensity <input type="range" id="dir-intensity" min="0" max="20" step="0.1"> <span class="light-value" id="dir-intensity-val">—</span></label>
-            <label>X <input type="range" id="dir-x" min="-20" max="20" step="0.5"> <span class="light-value" id="dir-x-val">—</span></label>
-            <label>Y <input type="range" id="dir-y" min="-20" max="20" step="0.5"> <span class="light-value" id="dir-y-val">—</span></label>
-            <label>Z <input type="range" id="dir-z" min="-20" max="20" step="0.5"> <span class="light-value" id="dir-z-val">—</span></label>
-
-            <label>Azimuth <input type="range" id="dir-azimuth" min="-180" max="180" step="1"> <span class="light-value" id="dir-azimuth-val">—</span></label>
-<label>Elevation <input type="range" id="dir-elevation" min="-89" max="89" step="1"> <span class="light-value" id="dir-elevation-val">—</span></label>
-            <label>Color <input type="color" id="dir-color"></label>
-        </div>
-
-                <div class="light-group">
-            <strong>Directional Light 2</strong>
-            <label>Intensity <input type="range" id="dir-intensity-2" min="0" max="20" step="0.1"> <span class="light-value" id="dir-intensity-val-2">—</span></label>
-            <label>X <input type="range" id="dir-x-2" min="-20" max="20" step="0.5"> <span class="light-value" id="dir-x-val-2">—</span></label>
-            <label>Y <input type="range" id="dir-y-2" min="-20" max="20" step="0.5"> <span class="light-value" id="dir-y-val-2">—</span></label>
-            <label>Z <input type="range" id="dir-z-2" min="-20" max="20" step="0.5"> <span class="light-value" id="dir-z-val-2">—</span></label>
-            <label>Azimuth <input type="range" id="dir-azimuth-2" min="-180" max="180" step="1"> <span class="light-value" id="dir-azimuth-val-2">—</span></label>
-<label>Elevation <input type="range" id="dir-elevation-2" min="-89" max="89" step="1"> <span class="light-value" id="dir-elevation-val-2">—</span></label>
-                    <label>Color <input type="color" id="dir-color-2"></label>
-        </div>
-
-        <div class="light-group">
-    <strong>Tracking Smoothing</strong>
-    <label>Marker Correction <input type="range" id="marker-correction-alpha" min="0.05" max="1" step="0.05"> <span class="light-value" id="marker-correction-alpha-val">—</span></label>
-    <label>Snap Threshold (°) <input type="range" id="marker-snap-threshold" min="1" max="45" step="1"> <span class="light-value" id="marker-snap-threshold-val">—</span></label>
-    <label>Rotation Lerp Speed <input type="range" id="rotation-lerp-speed" min="0.5" max="10" step="0.1"> <span class="light-value" id="rotation-lerp-speed-val">—</span></label>
-<label>Rotation Multiplier <input type="range" id="rotation-multiplier" min="0.2" max="8" step="0.1"> <span class="light-value" id="rotation-multiplier-val">—</span></label>
-        <label>Anticipation Lookahead <input type="range" id="anticipation-lookahead" min="1" max="10" step="1"> <span class="light-value" id="anticipation-lookahead-val">—</span></label>
-        </div>
-
-
-
-    </div>
-</div>
-</div>
-
-<div id="hotspot-layer"></div>
-
+<!-- Hotspot info overlay -->
 <div id="hotspot-overlay">
     <div id="hotspot-overlay-content">
-        <button id="hotspot-overlay-close">&times;</button>
+        <button id="hotspot-overlay-close" type="button" aria-label="Close">&times;</button>
         <h2 id="hotspot-overlay-title"></h2>
-        <p id="hotspot-overlay-text"></p>
-        <div id="hotspot-overlay-images"></div>
+        <div id="hotspot-overlay-text"></div>
+        <div id="hotspot-overlay-media"></div>
     </div>
 </div>
 

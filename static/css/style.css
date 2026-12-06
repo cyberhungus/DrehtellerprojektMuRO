@@ -1,1168 +1,302 @@
-/* ═══════════════════════════════════════════════════════════
-   FONTS
-   ═══════════════════════════════════════════════════════════ */
-@font-face {
-    font-family: 'Montserrat';
-    src: url('/static/fonts/Montserrat-Light.ttf') format('truetype');
-    font-weight: 300;
-    font-style: normal;
-}
-@font-face {
-    font-family: 'Montserrat';
-    src: url('/static/fonts/Montserrat-Regular.ttf') format('truetype');
-    font-weight: 400;
-    font-style: normal;
-}
-@font-face {
-    font-family: 'Montserrat';
-    src: url('/static/fonts/Montserrat-SemiBold.ttf') format('truetype');
-    font-weight: 600;
-    font-style: normal;
-}
-@font-face {
-    font-family: 'Montserrat';
-    src: url('/static/fonts/Montserrat-Bold.ttf') format('truetype');
-    font-weight: 700;
-    font-style: normal;
-}
+/* app.css — layout modelled on the "BIM Safety Check" screenshot:
+   white header strip · grey 3D stage · blue button bar. */
 
-/* ═══════════════════════════════════════════════════════════
-   GLOBAL RESET
-   ═══════════════════════════════════════════════════════════ */
-* {
-    font-family: 'Montserrat', sans-serif;
-    font-weight: 300;
-}
-html,
-body {
-    margin: 0;
-    padding: 0;
-    width: 100%;
-    height: 100%;
-    overflow: hidden;
-}
-canvas {
-    display: block;
-    /* OrbitControls handles all touch gestures itself — stop the browser from
-       also trying to interpret pans/pinches as scrolls or zooms. */
-    touch-action: none;
-}
-
-/* ═══════════════════════════════════════════════════════════
-   GLOBAL UTILITY
-   ═══════════════════════════════════════════════════════════ */
-.hidden {
-    display: none !important;
-}
-
-/* ═══════════════════════════════════════════════════════════
-   CUSTOMIZABLE POPUP MARGINS
-   ═══════════════════════════════════════════════════════════ */
 :root {
-    --hotspot-margin-top: 40px;
-    --hotspot-margin-right: 40px;
-    --hotspot-margin-bottom: 40px;
-    --hotspot-margin-left: 40px;
+    --blue: #004a8f;
+    --cyan: #00d8f0;
+    --stage: #666666;
+    --pill-bg: #555555;
+    --header-h: 60px;
+    --footer-h: 50px;
+    font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
 }
 
-/* ═══════════════════════════════════════════════════════════
-   FIXED SCENE LOGO
-   ═══════════════════════════════════════════════════════════ */
-.logo-image {
-    position: fixed;
-    top: 40px;
-    left: 40px;
-    z-index: 900;
-    width: 300px;
-    height: auto;
-}
+* { box-sizing: border-box; }
 
-/* ═══════════════════════════════════════════════════════════
-   SCREENSAVER
-   ═══════════════════════════════════════════════════════════ */
-#screensaver {
-    position: fixed;
-    top: 0;
-    left: 0;
-    width: 100vw;
-    height: 100vh;
-    background: #000;
-    display: none;
-    align-items: center;
-    justify-content: center;
-    z-index: 1000;
-    cursor: none;
-}
-#screensaver img {
-    max-width: 100%;
-    max-height: 100%;
-    object-fit: contain;
-}
-.screensaver-image {
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
+html, body {
+    margin: 0;
     height: 100%;
-    object-fit: cover;
+    overflow: hidden;
+    background: #fff;
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: manipulation;
 }
 
-/* ═══════════════════════════════════════════════════════════
-   DRAWER TOGGLE HANDLE
-   ═══════════════════════════════════════════════════════════ */
-#drawer-toggle {
-    position: fixed;
-    bottom: 0;
-    left: 50%;
-    transform: translateX(-50%);
-    width: auto;
-    min-width: 170px;
-    height: 58px;
-    padding: 0 28px;
-    border-radius: 20px 20px 0 0;
-    border: 1px solid rgba(0, 0, 0, 0.08);
-    border-bottom: none;
-    background-color: #ffffff;
-    color: #555555;
-    font-size: 24px;
-    font-weight: 500;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 12px;
-    cursor: pointer;
-    box-shadow: 0 -4px 10px rgba(0, 0, 0, 0.08);
-    z-index: 20;
-    transition: background 0.2s ease, transform 0.15s ease, box-shadow 0.2s ease;
-}
-#drawer-toggle:hover {
-    background-color: #f6f6f6;
-    box-shadow: 0 -4px 14px rgba(0, 0, 0, 0.12);
-    transform: translateX(-50%) translateY(-4px);
-}
-#drawer-toggle.hidden {
-    display: none;
-}
-.drawer-toggle-icon {
+button { font-family: inherit; cursor: pointer; }
+
+#app {
     display: grid;
-    grid-template-columns: repeat(4, 7px);
-    grid-template-rows: repeat(2, 7px);
-    gap: 4px;
-    flex-shrink: 0;
-}
-.drawer-toggle-icon span {
-    width: 7px;
-    height: 7px;
-    border-radius: 1px;
-    background-color: #9a9a9a;
-}
-.drawer-toggle-label {
-    line-height: 1;
-    white-space: nowrap;
-}
-
-/* ═══════════════════════════════════════════════════════════
-   STATUS TEXT
-   ═══════════════════════════════════════════════════════════ */
-#status-text {
-    position: fixed;
-    top: 150px;
-    left: 40px;
-    background: transparent;
-    color: #515151;
-    font-weight: 300;
-    font-size: 26px;
-    letter-spacing: 0.3px;
-    z-index: 900;
-    max-width: 40vw;
-    text-align: right;
-    pointer-events: none;
-}/* ═══════════════════════════════════════════════════════════
-   TOGGLE BAR
-   ═══════════════════════════════════════════════════════════ */
-#toggle-bar {
-    position: fixed;
-    bottom: 0;
-    left: 0;
-    width: 100vw;
-    height: 20vh;
-    display: flex;
-    flex-direction: row;
-    align-items: stretch;
-    gap: 14px;
-    padding: 14px;
-    box-sizing: border-box;
-    z-index: 1000;
-    background: transparent;
-    transform: translateY(100%);
-    transition: transform 0.3s ease;
-}
-#toggle-bar.open {
-    transform: translateY(0);
-}
-.model-toggle-btn {
-    position: relative;
-    flex: 1 1 0;
-    overflow: hidden;
-    background: #d4d4d4;                 /* was #888888 — lighter grey */
-    border: 1px solid black;
-    border-radius: 0 0 16px 0;
-    cursor: pointer;
-    transition: background 0.2s, border-radius 0.2s;
-}
-.model-toggle-btn:hover {
-    background: #e0e0e0;                 /* was #999999 */
-}
-
-.model-toggle-btn.active {
-    background: #c8c8c8;                 /* was #7a7a7a */
-    box-shadow: inset 0 0 0 2px #00AC00;
-
-}
-.model-toggle-icon {
-    position: absolute;
-    top: 45px;
-    left: 0;
-    width: 100%;
-    height: calc(100% - 40px);
-    object-fit: scale-down;
-    pointer-events: none;
-}
-.model-toggle-label {
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 0;
-    height: 40px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 0 22px;
-    box-sizing: border-box;
-    background: #ffffff;
-    color: #333333;
-    font-size: 12px;
-    font-weight: 500;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    pointer-events: none;
-    /* Full border — transparent when inactive so layout doesn't shift */
-    border: 2px solid transparent;
-    border-bottom: none;                 /* no bottom edge — the strip sits flush against the image */
-    transition: border-color 0.2s ease;
-}
-.model-toggle-label::before {
-    content: '';
-    width: 0;
-    height: 0;
-    flex-shrink: 0;
-    border-top: 4px solid transparent;
-    border-bottom: 4px solid transparent;
-    border-left: 6px solid #333333;
-}
-.model-toggle-btn.active .model-toggle-label {
-    color: #00AC00;
-    border-color: #00AC00;
-      font-weight: 700;
-
-}
-.model-toggle-btn.active .model-toggle-label::before {
-    border-left-color: #00AC00;
-}
-
-/* ═══════════════════════════════════════════════════════════
-   DEBUG OVERLAY
-   ═══════════════════════════════════════════════════════════ */
-#debug-overlay {
-    position: fixed;
-    top: 20px;
-    left: 20px;
-    background: rgba(0, 0, 0, 0.75);
-    color: #00AC00;
-    font-size: 13px;
-    font-weight: 300;
-    padding: 12px 16px;
-    border-radius: 6px;
-    line-height: 1.6;
-    z-index: 499;
-    display: none;
-    white-space: pre;
-    max-height: 80vh;
-    overflow-y: auto;
-    pointer-events: auto;
-}
-#debug-overlay strong {
-    color: #fff;
-    font-weight: 600;
-}
-#light-controls {
-    pointer-events: auto;
-    margin-top: 4px;
-    padding-top: 2px;
-    border-top: 1px solid rgba(255, 255, 255, 0.25);
-}
-#light-controls .light-group {
-    margin-bottom: 2px;
-}
-#light-controls label {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: 2px 0;
-    font-weight: 300;
-}
-#light-controls input[type="range"] {
-    flex: 1;
-    accent-color: #00AC00;
-}
-#light-controls input[type="color"] {
-    width: 28px;
-    height: 20px;
-    padding: 0;
-    border: none;
-    background: none;
-    cursor: pointer;
-}
-#light-controls .light-value {
-    min-width: 42px;
-    text-align: right;
-    color: #00AC00;
-    font-variant-numeric: tabular-nums;
-    font-weight: 300;
-}
-.rotate-controls {
-    display: flex;
-    gap: 8px;
-    margin-top: 4px;
-}
-.rotate-btn {
-    flex: 1;
-    padding: 6px 12px;
-    font-size: 13px;
-    color: #f0f0f0;
-    font-weight: 300;
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.25);
-    border-radius: 6px;
-    cursor: pointer;
-    transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
-}
-.rotate-btn:hover {
-    background: rgba(255, 255, 255, 0.16);
-    border-color: rgba(255, 255, 255, 0.4);
-}
-.rotate-btn:active {
-    background: rgba(255, 255, 255, 0.24);
-    transform: scale(0.97);
-}
-
-/* ═══════════════════════════════════════════════════════════
-   HOTSPOT LAYER
-   ═══════════════════════════════════════════════════════════ */
-#hotspot-layer {
-    position: fixed;
-    top: 0;
-    left: 0;
-    width: 100vw;
+    grid-template-rows: var(--header-h) 1fr var(--footer-h);
     height: 100vh;
-    pointer-events: none;
-    z-index: 500;
+    height: 100dvh;
 }
-.hotspot-btn {
-    position: absolute;
-    width: 40px;
-    height: 40px;
-    border-radius: 50%;
-    transform: translate(-50%, -50%);
-    pointer-events: auto;
-    cursor: pointer;
+
+/* ---------- header ---------- */
+#header {
     display: flex;
     align-items: center;
-    justify-content: center;
-    transition: transform 0.15s ease, box-shadow 0.15s ease;
-    padding: 0;
-    box-sizing: border-box;
-    z-index: 500;
+    padding: 0 20px;
+    background: #fff;
+}
+
+#logo-placeholder {
+    width: 150px;
+    height: 38px;
+    border: 2px dashed #9aa5b1;
+    border-radius: 6px;
     background: transparent;
-    border: none;
-    outline: none;
-    appearance: none;
-    -webkit-appearance: none;
+    color: #7b8794;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.2em;
 }
-.hotspot-btn--green {
-    box-shadow: 0 2px 10px rgba(34, 197, 94, 0.55);
+#logo-placeholder:active { background: #eef2f6; }
+
+/* ---------- stage ---------- */
+#stage {
+    position: relative;
+    background: var(--stage);
+    overflow: hidden;
 }
-.hotspot-btn--blue {
-    box-shadow: 0 2px 10px rgba(59, 130, 246, 0.55);
-}
-.hotspot-btn--pink {
-    box-shadow: 0 2px 10px rgba(236, 72, 153, 0.55);
-}
-.hotspot-btn:hover {
-    transform: translate(-50%, -50%) scale(1.12);
-}
-.hotspot-btn--green:hover {
-    box-shadow: 0 0 18px rgba(34, 197, 94, 0.75);
-}
-.hotspot-btn--blue:hover {
-    box-shadow: 0 0 18px rgba(59, 130, 246, 0.75);
-}
-.hotspot-btn--pink:hover {
-    box-shadow: 0 0 18px rgba(236, 72, 153, 0.75);
-}
-.hotspot-btn:active {
-    transform: translate(-50%, -50%) scale(1.22);
-}
-.hotspot-btn--green:active {
-    box-shadow: 0 0 22px rgba(34, 197, 94, 0.85);
-}
-.hotspot-btn--blue:active {
-    box-shadow: 0 0 22px rgba(59, 130, 246, 0.85);
-}
-.hotspot-btn--pink:active {
-    box-shadow: 0 0 22px rgba(236, 72, 153, 0.85);
-}
-.hotspot-icon {
-    width: 40px;
-    height: 40px;
-    object-fit: contain;
-    display: block;
-    pointer-events: none;
-}
-.hotspot-label {
+#stage canvas { display: block; width: 100%; height: 100%; }
+
+/* ---------- step buttons (top right) ---------- */
+#step-actions {
     position: absolute;
     top: 48px;
-    left: 50%;
-    transform: translateX(-50%);
-    white-space: nowrap;
-    background: rgba(0, 0, 0, 0.75);
-    color: #fff;
-    font-size: 12px;
-    font-weight: 300;
-    padding: 3px 8px;
-    border-radius: 4px;
-    pointer-events: none;
+    right: 0;
+    z-index: 5;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 16px;
 }
 
-/* ═══════════════════════════════════════════════════════════
-   LOADING OVERLAY
-   ═══════════════════════════════════════════════════════════ */
-#loading-overlay {
-    position: fixed;
-    top: 0;
-    left: 0;
-    width: 100vw;
-    height: 100vh;
-    background: #111;
+.step-btn {
     display: flex;
     align-items: center;
-    justify-content: center;
-    z-index: 3000;
-}
-#loading-content {
-    width: 400px;
-    max-width: 80vw;
-    color: #fff;
-    text-align: center;
-    font-weight: 300;
-}
-#loading-title {
+    gap: 12px;
+    padding: 14px 28px 14px 20px;
+    border: 4px solid var(--cyan);
+    border-right: none;
+    border-radius: 999px 0 0 999px;
+    background: var(--pill-bg);
+    color: var(--cyan);
     font-size: 20px;
-    margin-bottom: 8px;
-    font-weight: 300;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.3);
+    animation: step-btn-in 0.35s ease both;
+    transition: background 0.15s ease, transform 0.1s ease;
 }
-#loading-current-file {
-    font-size: 13px;
-    color: #aaa;
-    margin-bottom: 16px;
-    min-height: 18px;
-    word-break: break-word;
-    font-weight: 300;
+.step-btn:hover { background: #4a4a4a; }
+.step-btn:active { transform: scale(0.97); }
+.step-btn:nth-child(2) { animation-delay: 0.08s; }
+
+.step-btn-icon {
+    display: inline-flex;
+    width: 32px;
+    height: 32px;
+    flex: none;
 }
-#loading-bar-track {
+.step-btn-icon svg, .step-btn-icon img {
     width: 100%;
-    height: 8px;
-    background: rgba(255, 255, 255, 0.15);
-    border-radius: 4px;
-    overflow: hidden;
-}
-#loading-bar-fill {
     height: 100%;
-    width: 0%;
-    background: rgba(40, 140, 255, 0.9);
-    transition: width 0.15s ease;
-}
-#loading-progress-text {
-    font-size: 13px;
-    color: #ccc;
-    margin-top: 8px;
-    font-weight: 300;
-}
-#loading-overall-text {
-    font-size: 12px;
-    color: #777;
-    margin-top: 4px;
-    font-weight: 300;
+    fill: none;
+    stroke: var(--cyan);
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
 }
 
-/* ═══════════════════════════════════════════════════════════
-   CONNECTION WARNING
-   ═══════════════════════════════════════════════════════════ */
-#connection-warning {
-    position: fixed;
-    bottom: 16px;
-    left: 16px;
-    z-index: 1000;
-    display: none;
+@keyframes step-btn-in {
+    from { opacity: 0; transform: translateX(40px); }
+    to   { opacity: 1; transform: none; }
+}
+
+/* ---------- bottom bar ---------- */
+#footer {
+    display: flex;
     align-items: center;
     gap: 10px;
-    max-width: 320px;
-    padding: 10px 14px;
-    font-size: 13px;
-    font-weight: 300;
+    padding: 0 16px;
+    background: var(--blue);
     color: #fff;
-    background: rgba(180, 40, 40, 0.92);
-    border: 1px solid rgba(255, 255, 255, 0.25);
-    border-radius: 6px;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
-}
-#connection-warning.visible {
-    display: flex;
-}
-#connection-warning-dismiss {
-    background: none;
-    border: none;
-    color: #fff;
-    font-size: 16px;
-    line-height: 1;
-    cursor: pointer;
-    padding: 0 2px;
-    font-weight: 300;
 }
 
-/* ═══════════════════════════════════════════════════════════
-   MODEL-SWITCH COVER OVERLAY
-   ═══════════════════════════════════════════════════════════ */
-#model-switch-overlay {
-    position: fixed;
-    inset: 0;
-    background: #ffffff;
-    opacity: 0;
-    pointer-events: none;
-    z-index: 500;
-    transition: opacity 0.3s ease;
-}
-
-/* ═══════════════════════════════════════════════════════════
-   GREEN HOTSPOT TOGGLE
-   ═══════════════════════════════════════════════════════════ */
-#green-hotspots-toggle {
-    position: fixed;
-    bottom: 20px;
-    right: 20px;
-    z-index: 100;
-    width: 48px;
-    height: 48px;
-    border-radius: 50%;
-    border: none;
-    background: #00AC00;
-    color: white;
-    font-size: 22px;
-    line-height: 1;
-    cursor: pointer;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
-    transition: background 0.25s ease, transform 0.2s ease;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    user-select: none;
-}
-#green-hotspots-toggle:hover {
-    transform: scale(1.08);
-}
-#green-hotspots-toggle.hidden {
-    display: none !important;
-}
-#green-hotspots-toggle.inactive {
-    background: #888;
-}
-#green-hotspots-toggle.inactive:hover {
-    background: #777;
-}
-
-/* ═══════════════════════════════════════════════════════════
-   MOUSE ROTATION TOGGLE
-   ═══════════════════════════════════════════════════════════ */
-#mouse-rotation-toggle {
-    position: fixed;
-    top: 20px;
-    right: 20px;
-    z-index: 100;
-    width: 48px;
-    height: 48px;
-    border-radius: 50%;
-    border: none;
-    background: #00AC00;
-    color: white;
-    font-size: 22px;
-    line-height: 1;
-    cursor: pointer;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
-    transition: background 0.25s ease, transform 0.2s ease;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    user-select: none;
-}
-#mouse-rotation-toggle:hover {
-    transform: scale(1.08);
-}
-#mouse-rotation-toggle.inactive {
-    background: #888;
-}
-#mouse-rotation-toggle.inactive:hover {
-    background: #777;
-}
-
-/* ═══════════════════════════════════════════════════════════
-   HOTSPOT OVERLAY — BACKDROP
-   ═══════════════════════════════════════════════════════════ */
-#hotspot-overlay {
-    position: fixed;
-    top: 0;
-    left: 0;
-    width: 100vw;
-    height: 100vh;
-    background: rgba(0, 0, 0, 0.5);
-    display: none; /* JS sets to 'flex' when opened */
-    align-items: stretch;
-    justify-content: stretch;
-    z-index: 2000;
-    padding: var(--hotspot-margin-top) var(--hotspot-margin-right) var(--hotspot-margin-bottom) var(--hotspot-margin-left);
-    box-sizing: border-box;
-}
-
-
-
-/* ═══════════════════════════════════════════════════════════
-   HOTSPOT OVERLAY — CONTENT BOX
-   ═══════════════════════════════════════════════════════════ */
-#hotspot-overlay-content {
-    position: relative;
-    background: #fff;
-    width: 100%;
-    height: 100%;
-    border-radius: 20px;
-    border: 2px solid #00AC00;
-    box-sizing: border-box;
-    padding: 30px 40px;
-    font-weight: 300;
-    display: flex;
-    flex-direction: column;
-    overflow: visible;
-}
-
-/* ── TOP BAR: title + subtitle (left), logo (right) ── */
-.hotspot-overlay-topbar {
-    flex: 0 0 auto;
-    display: flex;
-    align-items: center; /* already centers logo against titleblock height — keep this */
-    justify-content: space-between;
-    gap: 24px;
-    padding-bottom: 16px;
-    margin-bottom: 16px;
-    border-bottom: 1px solid rgba(0, 0, 0, 0.08);
-}
-.hotspot-overlay-titleblock {
-    display: flex;
-    flex-direction: column;
-    flex: 1 1 auto;
-    min-width: 0;
-}
-#hotspot-overlay-title {
-    margin: 0;
-    font-size: 34px; /* was 26px */
-    font-weight: 600;
-    color: #333333;
-}
-.hotspot-overlay-subtitle {
-    font-size: 24px;
-    font-style: italic;
-    font-weight: 300;
-    opacity: 0.7;
-    color: #3a3a3a;
-    margin-top: 4px;
-}
-.hotspot-overlay-subtitle.hidden {
-    display: none;
-}
-.hotspot-overlay-logo {
-    flex: 0 0 auto;
-    max-height: 72px; /* was 60px — scales up slightly with the taller title block */
-    max-width: 180px; /* was 160px */
-    width: auto;
-    height: auto;
-    object-fit: contain;
-    pointer-events: none;
-}
-.hotspot-overlay-logo.hidden {
-    display: none;
-}
-
-/* ── SCROLL AREA: text + images scroll together ── */
-.hotspot-overlay-scroll {
-    flex: 1 1 auto;
-    min-height: 0;
-    overflow-y: auto;
-    overflow-x: hidden;
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    column-gap: 30px;
-    align-items: start;
-
-    /* ── Touchscreen scroll performance ──
-       Only vertical scroll is allowed here — no pinch, no horizontal pan, no
-       browser-interpreted rotation. This lets the compositor commit the scroll
-       immediately instead of waiting to disambiguate the gesture first. */
-    touch-action: pan-y;
-    /* Contain scroll chaining: reaching an end doesn't bounce the page behind. */
-    overscroll-behavior: contain;
-    /* Legacy iOS momentum scrolling; harmless on other platforms. */
-    -webkit-overflow-scrolling: touch;
-    /* Promote to its own compositor layer so scrolling runs off the main
-       thread even while other things (image decode, model restore) happen. */
-    will-change: transform;
-}
-#hotspot-overlay-text {
-    grid-column: 1;
-    font-size: 24px;
-    line-height: 1.6;
-    color: #777777;
-    margin: 0 0 20px 0;
-    white-space: pre-line;
-}
-#hotspot-overlay-text > :first-child {
-    margin-top: 0;
-}
-
-/* Skip layout and paint for paragraphs that are scrolled offscreen. For the
-   long deep-dive texts (e.g. Accommodation Specifications) this avoids the
-   browser measuring and drawing content the user can't see — a real win
-   when scrolling on a weak GPU. contain-intrinsic-size is a placeholder
-   height so the scrollbar doesn't jump as content is measured on entry. */
-#hotspot-overlay-text > * {
-    content-visibility: auto;
-    contain-intrinsic-size: 1px 300px;
-}
-
-#hotspot-overlay-images {
-    grid-column: 2;
-    grid-row: 1;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    width: 100%;
-    height: auto;
-    min-height: 0;
-    margin-top: 0;
-    overflow: visible;
-}
-#hotspot-overlay-images img,
-#hotspot-overlay-images video {
-    flex: 0 0 auto;
-    width: 100%;
-    height: auto;
-    min-height: 0;
-    object-fit: contain;
-    border-radius: 12px;
-}
-.hotspot-overlay-image {
-    width: 100%;
-    display: block;
-}
-.hotspot-overlay-image--contain {
-    object-fit: contain;
-    max-height: 240px;
-    background: #fff;
-    padding: 12px;
-    box-sizing: border-box;
-}
-.hotspot-overlay-image--cover {
-    object-fit: cover;
-}
-/* ═══════════════════════════════════════════════════════════
-   FULL-SLIDESHOW MODE — no scrolling, fill the whole box
-   (applied when a deep dive has a slideshow and NO text)
-   ═══════════════════════════════════════════════════════════ */
-#hotspot-overlay-content.slideshow-full .hotspot-overlay-titleblock {
-    display: none;
-}
-#hotspot-overlay-content.slideshow-full .hotspot-overlay-scroll {
-    grid-template-columns: 1fr;
-    grid-template-rows: 1fr;   /* single row fills the wrapper's height */
-    align-items: stretch;
-    overflow: hidden;
-}
-#hotspot-overlay-content.slideshow-full #hotspot-overlay-images {
-    grid-column: 1 / -1;
-    grid-row: 1;
-    width: 100%;
-    height: 100%;              /* now resolves, because the row is 1fr */
-    min-height: 0;
-    margin-top: 0;
-    overflow: hidden;
-}
-#hotspot-overlay-content.slideshow-full .hotspot-slideshow {
-    height: 100%;
-    min-height: 0;             /* lets the flex column actually shrink */
-}
-#hotspot-overlay-content.slideshow-full .slideshow-image-wrapper {
-    flex: 1 1 auto;
-    min-height: 0;
-}
-#hotspot-overlay-content.slideshow-full .slideshow-image {
-    width: 100%;
-    height: 100%;
-    object-fit: contain;       /* shrink to fit instead of getting cropped */
-}
-
-/* ═══════════════════════════════════════════════════════════
-   HOTSPOT OVERLAY — BADGE ICON (top-left) + CLOSE (top-right)
-   ═══════════════════════════════════════════════════════════ */
-.hotspot-overlay-icon {
-    position: absolute;
-    top: -35px;
-    left: -35px;
-    width: 70px;
-    height: 70px;
-    border-radius: 50%;
-    background: #ffffff;
-    box-sizing: border-box;
-    object-fit: contain;
-    z-index: 10;
-}
-#hotspot-overlay-close {
-    position: absolute;
-    top: -35px;
-    right: -35px;
-    width: 70px;
-    height: 70px;
-    border-radius: 50%;
-    background: #ffffff;
-    border: 2px solid #aaaaaa;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 36px;
-    line-height: 1;
-    cursor: pointer;
-    color: #aaaaaa;
-    font-weight: 300;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
-    transition: transform 0.15s ease, box-shadow 0.15s ease;
-    z-index: 10;
-}
-#hotspot-overlay-close:hover {
-    transform: scale(1.08);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
-}
-
-/* ═══════════════════════════════════════════════════════════
-   HOTSPOT OVERLAY — VARIANT COLOURS
-   ═══════════════════════════════════════════════════════════ */
-.hotspot-overlay--green #hotspot-overlay-content { border-color: #00AC00; }
-.hotspot-overlay--blue  #hotspot-overlay-content { border-color: #3498db; }
-.hotspot-overlay--pink  #hotspot-overlay-content { border-color: #e84393; }
-
-.hotspot-overlay--green .hotspot-overlay-icon { border-color: #00AC00; }
-.hotspot-overlay--blue  .hotspot-overlay-icon { border-color: #3498db; }
-.hotspot-overlay--pink  .hotspot-overlay-icon { border-color: #e84393; }
-
-.hotspot-overlay--green #hotspot-overlay-close { border-color: #00AC00; color: #00AC00; }
-.hotspot-overlay--blue  #hotspot-overlay-close { border-color: #3498db; color: #3498db; }
-.hotspot-overlay--pink  #hotspot-overlay-close { border-color: #e84393; color: #e84393; }
-
-
-/* ═══════════════════════════════════════════════════════════
-   DEEP-DIVE BUTTONS
-   ═══════════════════════════════════════════════════════════ */
-.hotspot-deep-dive-buttons {
-    position: absolute;
-    bottom: 0;
-    left: 40px;
-    transform: translateY(50%);
-    z-index: 30;
-    display: none;
-    flex-wrap: wrap;
-    gap: 12px;
-    justify-content: flex-start;
-    align-items: center;
-    background: transparent;
-    padding: 0;
-    margin: 0;
-    width: auto;
-    pointer-events: auto;
-}
-.hotspot-deep-dive-buttons.visible {
-    display: flex;
-}
-
-.hotspot-deep-dive {
-    background: #ffffff;
-    color: #333333;                       /* fallback colour, overridden per variant below */
-    border: 2px solid #333333;            /* fallback border, overridden per variant below */
-    border-radius: 50px;
-    padding: 10px 30px;                   /* 10 instead of 12 to keep visual size roughly the same now that a 2px border is added */
-    font-size: 18px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background 0.2s ease, color 0.2s ease, border-color 0.2s ease,
-                transform 0.15s ease, box-shadow 0.15s ease;
+.bar-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
-    letter-spacing: 0.3px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-    font-family: 'Montserrat', sans-serif;
-    white-space: nowrap;
-}
-.hotspot-deep-dive:hover {
-    transform: scale(1.06);
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
-}
-.hotspot-deep-dive:active {
-    transform: scale(0.94);
-}
-.hotspot-deep-dive::before {
-    content: none;
-}
-
-/* ── Variant colours: white fill, coloured border + text ── */
-.hotspot-overlay--green .hotspot-deep-dive {
-    background: #ffffff;
-    color: #00AC00;
-    border-color: #00AC00;
-}
-.hotspot-overlay--blue .hotspot-deep-dive {
-    background: #ffffff;
-    color: #3498db;
-    border-color: #3498db;
-}
-.hotspot-overlay--pink .hotspot-deep-dive {
-    background: #ffffff;
-    color: #e84393;
-    border-color: #e84393;
-}
-
-
-
-/* ═══════════════════════════════════════════════════════════
-   SLIDESHOW
-   ═══════════════════════════════════════════════════════════ */
-.hotspot-slideshow {
-    position: relative;
-    width: 100%;
-    height: 100%;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    overflow: hidden;
-}
-.slideshow-loading,
-.slideshow-empty {
-    padding: 20px;
-    text-align: center;
-}
-.slideshow-image-wrapper {
-    position: relative;
-    flex: 1;
-    width: 95%;
-    min-height: 0;
-    overflow: hidden;
-}
-.slideshow-image {
-    width: 100%;
-    height: 100%;
-    display: block;
-    object-fit: contain;
-}
-.slideshow-nav-btn {
-    position: absolute;
-    top: 50%;
-    transform: translateY(-50%);
-    background: rgba(0, 0, 0, 0.55);
-    color: #fff;
-    border: none;
-    border-radius: 50%;
-    width: 75px;
-    height: 75px;
-    font-size: 30px;
-    cursor: pointer;
-    line-height: 1;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    transition: background 0.2s ease, transform 0.15s ease;
-    touch-action: manipulation;
-    user-select: none;
-}
-.slideshow-nav-btn:hover {
-    background: rgba(0, 0, 0, 0.75);
-}
-.slideshow-nav-btn:active {
-    transform: translateY(-50%) scale(0.92);
-}
-.slideshow-nav-btn--prev {
-    left: 12px;
-}
-.slideshow-nav-btn--next {
-    right: 12px;
-}
-.slideshow-dots {
-    display: flex;
-    gap: 10px;
-}
-.slideshow-dot {
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-    border: none;
-    background: rgba(255, 255, 255, 0.5);
-    cursor: pointer;
+    width: 38px;
+    height: 34px;
     padding: 0;
-    transition: background 0.2s ease, transform 0.15s ease;
-    touch-action: manipulation;
-}
-.slideshow-dot:hover {
-    background: rgba(255, 255, 255, 0.8);
-}
-.slideshow-dot:active {
-    transform: scale(0.85);
-}
-.slideshow-dot.active {
-    background: #000;
-    box-shadow: 0 0 8px rgba(255, 255, 255, 0.4);
-}
-.slideshow-counter {
-    font-size: 16px;
-    font-weight: 500;
-    color: #fff;
-    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
-    min-width: 40px;
-    text-align: center;
-}
-.slideshow-controls {
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 16px;
-    padding: 8px 16px;
-    margin: 0 auto;
-    background: rgba(0, 0, 0, 0.2);
-    border-radius: 30px;
-    backdrop-filter: blur(4px);
-}
-
-/* ═══════════════════════════════════════════════════════════
-   TOP-DOWN COORDINATE READOUT
-   ═══════════════════════════════════════════════════════════ */
-.topdown-info {
-    position: fixed;
-    top: 16px;
-    left: 50%;
-    transform: translateX(-50%);
-    padding: 6px 14px;
-    background: rgba(0, 0, 0, 0.7);
-    color: #fff;
-    font-family: monospace;
-    font-size: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.35);
     border-radius: 6px;
-    z-index: 9999;
-    pointer-events: none;
-    display: none;
+    background: rgba(255, 255, 255, 0.1);
+    transition: background 0.15s ease, opacity 0.15s ease;
 }
-.topdown-info.visible {
-    display: block;
+.bar-btn svg {
+    width: 22px;
+    height: 22px;
+    fill: none;
+    stroke: #fff;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
 }
+.bar-btn:hover { background: rgba(255, 255, 255, 0.2); }
+.bar-btn:disabled { opacity: 0.3; cursor: default; }
+.bar-btn.active { background: var(--cyan); border-color: var(--cyan); }
+.bar-btn.active svg { stroke: var(--blue); }
+#btn-free { margin-left: 14px; }
 
-
-
-
-/* ═══════════════════════════════════════════════════════════
-   VIDEO-FULL MODE — video with no text fills the whole box
-   ═══════════════════════════════════════════════════════════ */
-
-/* Hide the top bar (title + subtitle + logo) so nothing sits above the video */
-#hotspot-overlay-content.video-full .hotspot-overlay-topbar {
-    display: none;
-}
-
-/* The scroll wrapper becomes a full-bleed flex column with no padding/gap */
-#hotspot-overlay-content.video-full .hotspot-overlay-scroll {
+#brand {
+    margin-left: auto;
     display: flex;
-    flex-direction: column;
-    padding: 0;
-    margin: 0;
-    gap: 0;
-    overflow: hidden;
-    min-height: 0;
-    grid-template-columns: unset;   /* kill the base 1fr 1fr grid */
-    grid-template-rows: unset;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    text-transform: uppercase;
 }
+#brand svg { width: 20px; height: 20px; fill: none; stroke: #fff; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 
-/* Remove the text column entirely */
-#hotspot-overlay-content.video-full #hotspot-overlay-text {
+/* ---------- hotspots ---------- */
+#hotspot-layer { position: absolute; inset: 0; pointer-events: none; z-index: 4; }
+
+.hotspot-btn {
+    position: absolute;
     display: none;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    transform: translate(-50%, -50%);
+    pointer-events: auto;
+    cursor: pointer;
+    /* active look: steady cyan halo around the disc (replaces the pulse ring) */
+    box-shadow:
+        0 0 0 1px rgba(0, 216, 240, 0.9),
+        0 0 10px 3px rgba(0, 216, 240, 0.6),
+        0 0 28px 12px rgba(0, 140, 220, 0.45);
+}
+.hotspot-btn.visible { display: flex; }
+.hotspot-btn svg,
+.hotspot-btn img { width: 100%; height: 100%; border-radius: 50%; pointer-events: none; display: block; }
+
+
+
+/* ---------- hotspot overlay ---------- */
+#hotspot-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 30;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.6);
+}
+#hotspot-overlay-content {
+    position: relative;
+    width: min(900px, 92vw);
+    max-height: 86vh;
+    overflow-y: auto;
+    padding: 32px 36px;
+    border-top: 6px solid var(--cyan);
+    border-radius: 10px;
+    background: #fff;
+    color: #1f2933;
+}
+#hotspot-overlay-content h2 { margin: 0 40px 12px 0; color: var(--blue); }
+#hotspot-overlay-text p { margin: 0 0 10px; line-height: 1.5; }
+#hotspot-overlay-media img, #hotspot-overlay-media video {
+    display: block;
+    width: 100%;
+    max-height: 60vh;
+    margin-top: 12px;
+    border-radius: 6px;
+    object-fit: cover;
+}
+#hotspot-overlay-close {
+    position: absolute;
+    top: 10px;
+    right: 14px;
+    border: none;
+    background: none;
+    color: #52606d;
+    font-size: 34px;
+    line-height: 1;
 }
 
-/* Images wrapper fills the remaining space, and centres its child */
-#hotspot-overlay-content.video-full #hotspot-overlay-images {
-    grid-column: unset;
-    grid-row: unset;
-    flex: 1 1 auto;
+/* ---------- loading ---------- */
+#loading-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 0;
-    margin: 0;
-    gap: 0;
-    min-height: 0;
-    overflow: hidden;
-    width: 100%;
-    height: 100%;
+    background: var(--blue);
+    color: #fff;
 }
+#loading-content { width: min(420px, 80vw); text-align: center; }
+#loading-title { margin-bottom: 18px; font-size: 18px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
+#loading-bar-track { height: 8px; border-radius: 4px; background: rgba(255, 255, 255, 0.25); overflow: hidden; }
+#loading-bar-fill { width: 0; height: 100%; background: var(--cyan); transition: width 0.2s ease; }
+#loading-progress-text { margin-top: 10px; font-size: 13px; opacity: 0.8; }
 
-/* The video itself fills that wrapper */
-#hotspot-overlay-content.video-full .hotspot-overlay-video {
-    width: 100%;
-    height: 100%;
-    max-width: 100%;
-    max-height: 100%;
-    object-fit: contain;
-    margin: 0;
-    background: #000;
-}
 
-.hotspot-overlay-video {
-    background: transparent;
-}
-
-/* ═══════════════════════════════════════════════════════════
-   TEXT-FULL MODE — text with no media fills the whole box
-   ═══════════════════════════════════════════════════════════ */
-#hotspot-overlay-content.text-full .hotspot-overlay-scroll {
-    display: flex;
-    flex-direction: column;
-    grid-template-columns: unset;
-    grid-template-rows: unset;
-}
-#hotspot-overlay-content.text-full #hotspot-overlay-images {
+#website-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 9700;
     display: none;
+    justify-content: center;
+    align-items: center;
+    background: rgba(0,0,0,.75);
 }
-#hotspot-overlay-content.text-full #hotspot-overlay-text {
-    grid-column: unset;
-    flex: 1 1 auto;
+
+.website-overlay-content {
+    position: relative;
+    width: 92vw;
+    height: 92vh;
+    background: #fff;
+    border-radius: 8px;
+    overflow: hidden;
+}
+
+.website-overlay-close {
+    position: absolute;
+    right: 12px;
+    top: 12px;
+    z-index: 10;
+
+    width: 40px;
+    height: 40px;
+
+    border: none;
+    border-radius: 50%;
+
+    background: rgba(0,0,0,.75);
+    color: white;
+
+    font-size: 28px;
+    line-height: 1;
+
+    cursor: pointer;
+}
+
+#website-frame {
+    width: 100%;
+    height: 100%;
+    border: none;
 }

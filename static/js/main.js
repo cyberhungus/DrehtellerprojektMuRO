@@ -1,3428 +1,2273 @@
-import {
-    buttonConfig,
-    hotspotDefinitions,
-} from './hotspot-definitions.js';
-
 import * as THREE from 'three';
-
-
-// Maps a loaded model index to the drawer button that should appear active.
-// Base models whose only UI entry is a variant button point back at that
-// variant, so clicking a pink from a variant to reach the base keeps the
-// correct button lit instead of leaving every button inactive.
-const activeButtonForModel = {
-    0: 0,     // Base — its own button
-    1: 21,    // base reachable only via the Rockbags variant button
-    2: 31,    // CFE variant button
-    3: 41,    // Deck Payload variant button
-    4: 4,     // no variant — its own button
-    5: 61,    // ROV variant button
-    6: 71,    // Walk-to-Work variant button
-    7: 7,     // no variant — its own button
-    8: 8,     // no variant — its own button
-    // Variants map to themselves:
-    11: 0, 21: 21, 31: 31, 41: 41, 61: 61, 71: 71,
-};
-
-
 import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {DRACOLoader} from 'three/addons/loaders/DRACOLoader.js';
-import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+import {Rhino3dmLoader} from 'three/addons/loaders/3DMLoader.js';
 
-let camera, scene, renderer, controls;
-let ambientLight, directionalLight, directionalLight2,cameraLight; // hoisted so the debug-overlay light controls can reach them
-let lightVisual1, lightVisual2; // small sphere+line shown per light while the debug overlay (H) is open
+import {CONFIG} from './steps.js';
+import {StepFlow} from './step-engine.js';
 
-let renderLoopRunning = true;
+// ----------------------------------------------------------------------------
+// Tunables
+// ----------------------------------------------------------------------------
 
-// Set to true by applyFinalModeOverrides() when the backend reports --final.
-// Read once controls exist (in init()) to lock down every camera-movement
-// gesture — including OrbitControls' two-finger pan, which otherwise stays
-// live in final mode because enablePan defaults to true and is never toggled.
-let finalModeActive = false;
+// Global size multiplier for the whole model. 1 = as authored.
+// Meshes and hotspots both live under modelRoot, so they scale together.
+const MODEL_SCALE = 0.01;
 
-// Initial camera settings (edit these to change the starting view)
-const initialCameraPosition = new THREE.Vector3(-2.52, 0.67, 0);
-let initialTargetY = 0.25; // desired initial look height (controls.target.y)
-// Initial camera settings (edit these to change the starting view)
+// Where the debug panel persists its camera/light values across reloads.
+const DEBUG_STORAGE_KEY = 'debug.cameraLights.v1';
 
-let initialTargetZ = 0;   // <-- desired initial look depth (controls.target.z)
-let initialModelZ = 0; // initial Z offset for the active model
-let currentModelZ = 0;
+// Debug fly-keys (only active while the debug panel is open):
+//   U forward · J back · H left · K right · I up · Z down
+const MOVE_KEYS = new Set(['KeyU', 'KeyH', 'KeyJ', 'KeyK', 'KeyZ', 'KeyI']);
 
-// Toggle which boat models are loaded/active — index 0 = Boot 1, index 1 = Boot 2, etc.
-// Set to false to skip loading that model entirely (useful for testing/debugging).
-let modelEnabled = [true, true, true, false,false,false,true,false,false];
+// ----------------------------------------------------------------------------
+// State
+// ----------------------------------------------------------------------------
+const $ = (id) => document.getElementById(id);
 
+const stageEl = $('stage');
+const actionsEl = $('step-actions');
+const hotspotLayerEl = $('hotspot-layer');
+const prevBtn = $('btn-prev');
+const nextBtn = $('btn-next');
+const freeBtn = $('btn-free');
+const overlayEl = $('hotspot-overlay');
+let activeHotspots = new Set();
 
-
-
-// Live-editable min/max controls for the active model's hotspots (debug overlay)
-let hotspotRangeControlsEl;
-let hotspotRangeRows = new Map(); // id -> {minInput, maxInput}
-
-// Mouse-driven camera rotation toggle (top-right button) — starts OFF.
-let mouseRotationEnabled = false;
-let mouseRotationToggleBtn;
-let mouseRotationToggleIconEl; // <-- moved up here
-let mouseRotationSavedCameraState = null; // camera position/rotation/target, restored on toggle-off
-
-
-// Ghost mode — makes the boat models see-through. Persists across model switches.
-let ghostModeEnabled = false;
-let ghostToggleBtn;
-const GHOST_OPACITY = 0.25;   // tune to taste
-
+// Screensaver, info box, view shift
+let screensaverEl = null;                    // full-screen overlay image (step 0)
+let infoBoxEl = null;                        // left info box (3 headlines + 3 images)
+let infoBoxOpen = false;
+let viewShift = 0, lastShift = -1, lastViewW = 0, lastViewH = 0;   // px the 3D view is moved right
+let lastEncoderDeg = null;                   // baseline to detect "model was moved"
+const tintCache = new WeakMap();             // Material -> Map<hex, tinted clone>
+let websiteOverlayEl = null;
+let websiteFrameEl = null;
+let websiteBtnEl = null;
 
 
-// Global 3D offset applied to every hotspot marker, in the pivot's local space.
-// Adding (0.1, 0, 0) moves every marker 0.1 units along the pivot's +X axis —
-// same unit system the hotspot localPosition values use. Adjustable via the
-// debug overlay (press H). Persists across model switches.
-const hotspotOffset = new THREE.Vector3(-0.155, -0.265, 0);
+let renderer, scene, camera, controls;
+let keyLight, fillLight;                     // exposed for the debug panel
+const modelRoot = new THREE.Group();         // everything rotates with the table
+const nodeGroups = new Map();                // Object3D -> Set<partName>
+const partNodes = new Map();                 // partName -> Set<mesh> (for transparency)
+const materialBaseline = new WeakMap();      // Material -> {transparent, opacity, depthWrite}
+const origMaterials = new WeakMap();         // mesh  -> Material[] (authored, possibly shared)
+const hotspotItems = new Map();              // id -> { def, el, local: Vector3 }
+const pointer = new THREE.Vector2();        // mouse NDC used for ray-picking
+const raycaster = new THREE.Raycaster();    // click → model surface
+let clickMarker = null;                     // 3D marker pinned to the model
+let clickLocal = new THREE.Vector3();       // marker position in model space
+let clickLabel = null;                      // HTML label showing the coords
+let downX = 0, downY = 0;                 // pointer-down position (to ignore drags)
 
-// Path to the two icon files — swap these to point at your own SVGs.
-// LOCKED = shown while the mode is OFF (camera fixed). UNLOCKED = shown while
-// the mode is ON (free mouse rotation).
-let mouseRotationIconLockedSrc = 'static/images/icons/camera-video.svg';
-let mouseRotationIconUnlockedSrc = 'static/images/icons/camera-video-off.svg';
+// Rhino layers (3dm) — shown/toggled in the debug panel
+const layerInfo = new Map();                 // key -> { label, color, rhinoVisible, meshes:Set<Mesh> }
+const hiddenLayers = new Set();              // layer keys switched off in the debug panel
+let currentStep = null;                      // so layer toggles can re-apply step visibility
+let layerSectionEl = null;
 
-// Base modelIndex for the "Extra" model and its variants. Loaded unconditionally
-// (not gated by modelEnabled, which only controls Boot 1-9) — Extra and every one
-// of its variants always load. Chosen high enough (100+) to never collide with
-// boat indices (0-8) or boat-variant indices (11-98, from i*10+v).
-const EXTRA_MODEL_BASE_INDEX = 100;
+let flow;
+let freeMode = false;
 
+let targetYaw = 0;                           // radians, from the encoder
+const rotationLerpSpeed = CONFIG.rotationLerpSpeed ?? 4.5;
+let lastFrameTime = performance.now();       // THREE.Clock is deprecated
 
+// Debug panel state — declared here so it exists before bootstrap() runs.
+let debugPanel = null;
+let debugOpen = false;
+let infoVisible = false;         // model position/rotation overlay (shown in D mode)
+const debugRows = [];                        // { input, val, getValue }
+const debugColors = [];                     // { input, val, getHex } — light color pickers
+const debugCam = {azimuth: 0, elevation: 0, distance: 10};
+const debugMove = {speed: 5};                // fly speed (scene units / second)
+const moveKeys = new Set();                  // currently held fly-keys
+const _mFwd = new THREE.Vector3();
+const _mRight = new THREE.Vector3();
+const _mMove = new THREE.Vector3();
+const _UP = new THREE.Vector3(0, 1, 0);
+let DEFAULTS = null;                         // captured once at init
+let saveTimer = null;
 
-// Folder name of the "Extra" model on disk — static/models/<this>/<this>.gltf,
-// with variants at static/models/<this>_1/, <this>_2/, etc. Change this to load
-// a different model as the always-visible extra layer.
-const EXTRA_MODEL_FOLDER_NAME = 'Extra';
+const SHIELD_SVG =
+    '<svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.2 7.9-8 9-4.8-1.1-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg>';
 
-// Whether OrbitControls zoom (wheel/pinch) is allowed in the default
-// (rotation-off) state. Final mode locks this off so the kiosk view is
-// fully read-only. Independent of mouseRotationAllowZoom, which only
-// governs zoom *while* mouse-rotation mode is active.
-let cameraZoomEnabled = true;
-
-// Independent switch: whether OrbitControls zoom (wheel/pinch) is allowed
-// while mouse rotation mode is active.
-let mouseRotationAllowZoom = true;
-
-
-// For Aruco Based Detection
-let targetYaw = 0; // degrees, updated by SSE
-let rotationLerpSpeed = 4.5; // higher = snappier turn, tune to taste
-
-// For Keyboard Movement (DEBUG)
-const moveState = {forward: false, backward: false, left: false, right: false, up: false, down: false};
-const moveSpeed = 5; // units per second, tune to your scene scale
-
-// Master switch for WASD/arrow-key camera movement — set to false to disable
-// keyboard-driven camera movement entirely (e.g. for kiosk deployments where
-// only mouse rotation or the encoder should control the camera).
-let keyboardMovementEnabled = true;
-
-// One press of a rotate button (or N/M key) nudges targetYaw by this much.
-// The existing lerp in updateModelRotations() smooths the motion, so the
-// model glides to the new angle instead of snapping. 45° = 8 presses per
-// full turn — adjust to taste.
-const ROTATION_STEP = THREE.MathUtils.degToRad(45);
-
-// -------------------------------------------------------------------------
-// RECORDING / PERFORMANCE TUNING
-// -------------------------------------------------------------------------
-// TIME_SCALE slows every delta-driven animation (model rotation, camera
-// movement, rotate buttons). 0.1 = one-tenth speed → record, then speed the
-// footage back up 10× in your editor. Motion stays perfectly smooth after
-// the speed-up because every animation is delta-driven, not frame-driven.
-let TIME_SCALE = 1;
-
-// TARGET_FPS caps how often the scene is actually rendered. A steady low
-// framerate (e.g. 15) looks far better after speeding up than a jittery
-// high one. 0 = uncapped (native rAF rate).
-let TARGET_FPS = 30;
-
-// Accumulator for the frame cap — reset every time we actually draw.
-let _frameAccumulator = 0;
-
-const clock = new THREE.Clock();
-
-// Screensaver
-const screensaverTimeout = 60000; // ms of inactivity before screensaver shows
-const screensaverImages = ['static/images/screensaver-1.png', 'static/images/screensaver-2.png'];
-const screensaverImageHoldTime = 2000;
-const screensaverCrossfadeDuration = 4000;
-let screensaverTimer = null;
-let screensaverCycleTimer = null; // drives the hold→crossfade loop while active
-let screensaverEl, screensaverActive = false;
-let screensaverImgA, screensaverImgB; // two stacked, crossfadable images
-
-
-// Model visibility toggling — index matches button data-index
-let toggleableModels = []; // populated once models are loaded, see below
-// "Extra" model + its variants — always visible alongside whichever boat is
-// currently active, never hidden by selectModel()'s visibility swapping.
-// Separate from toggleableModels on purpose: that array is what selectModel()
-// shows/hides one-of, and Extra should never be part of that swap.
-let extraModels = []; // { name, object, materials }
-let activeModelIndex = null; // tracks most recently toggled-on model
-let hasSetInitialActiveModel = false;
-
-// Tracks whichever entry currently has its textures disposed (video playing).
-// Needed because disposeModelTextures() sets object.visible = false, which
-// makes getActiveModelEntry() unable to find it — so restore paths can't rely
-// on that lookup and must use this instead.
-let currentlyDisposedEntry = null;
-
-//For Hotspot Overlay
-let hotspotLayer;
-const hotspots = []; // { id, object, localPosition, minAngle, maxAngle, el, onClick }
-
-// Reused every frame instead of re-allocated
-const _worldPos = new THREE.Vector3();
-const _projected = new THREE.Vector3();
-
-// For Debug Overlay - press H:
-let debugOverlayVisible = false;
-let debugOverlayEl, debugModelNameEl, debugCamPosEl, debugCamRotEl, debugModelPosEl, debugModelRotEl;
-// Live snapshot of the base rotation used to decide which hotspots are
-// visible — the camera's azimuth around the active model, in the model's own
-// rotation frame. Written every frame by updateHotspots(), read by the debug
-// overlay (press H). Null while no model is active yet.
-let lastHotspotCameraAngle = null;
-
-// Reference to the debug overlay's angle readout element, created once in
-// initDebugOverlay() and only ever text-updated afterwards.
-let debugCamAngleEl;
-
-
-// For hotspot placement tool (Press P)
-let placementModeActive = false;
-const placementRaycaster = new THREE.Raycaster();
-const placementMouse = new THREE.Vector2();
-
-let hotspotOverlayEl, hotspotOverlayContentEl, hotspotOverlayIconEl,
-    hotspotOverlayTitleEl, hotspotOverlayTextEl, hotspotOverlayImagesEl,
-    hotspotOverlaySubtitleEl, hotspotOverlayLogoEl, // <-- new
-    deepDiveButtonsEl;
-
-let hotspotOverlayScrollEl;
-
-// Loading overlay - shown during startup while models are fetched
-let loadingOverlayEl, loadingTitleEl, loadingCurrentFileEl, loadingBarFillEl, loadingProgressTextEl,
-    loadingOverallTextEl;
-
-// Connection warning (camera/serial)
-let connectionWarningEl, connectionWarningTextEl, connectionWarningDismissEl;
-let connectionWarningDismissedFor = null; // text of the message the user dismissed — a *different* problem re-shows it
-const CONNECTION_POLL_INTERVAL = 2000; // ms between /api/state polls
-
-// Model-switch cover overlay — hides the instant swap between models (replaces the
-// old opacity crossfade, which caused overlapping translucent surfaces to blend
-// toward the white scene background). Must match the CSS transition duration on
-// #model-switch-overlay in index.html.
-let switchOverlayEl;
-let switchInProgress = false;
-const switchTransitionMs = 300;
-
-// Drawer + status text
-let drawerToggleEl, toggleBarEl, statusTextEl;
-let drawerOpen = false;
-
-// Valid hotspot color variants — used to validate hotspot definitions and to build
-// the CSS class / overlay class names (hotspot-btn--<variant>, hotspot-overlay--<variant>).
-const HOTSPOT_VARIANTS = ['green', 'blue', 'pink'];
-
-// Pixel size the hotspot PNG icons are rendered at — set inline (not left to CSS/the
-// image's natural size) so a hotspot never balloons to its source PNG's full
-// resolution. Adjust to taste.
-const HOTSPOT_ICON_SIZE = 40;
-
-// Green hotspots toggle state and button reference (will be assigned in initGreenToggle)
-let greenHotspotsVisible = true;   // true = visible
-let greenToggleBtn;                // will be assigned in initGreenToggle()
-
-// Slideshow deep-dive — tracks the autoplay interval so it can be stopped when
-// the overlay closes or a different deep dive/hotspot is opened.
-let slideshowAutoplayTimer = null;
-const SLIDESHOW_AUTOPLAY_MS = 4000;
-
-function clearSlideshowAutoplay() {
-    clearInterval(slideshowAutoplayTimer);
-    slideshowAutoplayTimer = null;
+// Danger hotspot: triangle with "!" (colour comes from the hotspot definition).
+function dangerSvg(color) {
+    return '<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">' +
+        `<path d="M20 4 L37.5 34.5 H2.5 Z" fill="${color}" stroke="#ffffff" stroke-width="3" stroke-linejoin="round"/>` +
+        '<rect x="18.3" y="14" width="3.4" height="11" rx="1.7" fill="#ffffff"/>' +
+        '<circle cx="20" cy="29.2" r="2" fill="#ffffff"/>' +
+        '</svg>';
 }
 
+// Info hotspot: round white marker with an "i".
+const INFO_SVG =
+    '<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">' +
+    '<circle cx="20" cy="20" r="18" fill="#ffffff" stroke="#9aa3ad" stroke-width="3"/>' +
+    '<circle cx="20" cy="12.5" r="2.6" fill="#33404d"/>' +
+    '<rect x="18" y="17" width="4" height="12.5" rx="2" fill="#33404d"/>' +
+    '</svg>';
 
-// --------------------------------------------
-// MODIFY the existing updateHotspots() function
-// --------------------------------------------
-// Find the original updateHotspots() and replace it with this version,
-// which adds a check for green hotspots and the global flag.
-function updateHotspots() {
-  if (hotspots.length === 0) return;
+// Default hotspot marker: cyan circle with a white smiley face.
+const SMILEY_SVG =
+    '<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">' +
+    '<circle cx="20" cy="20" r="18" fill="#00d8f0" stroke="#0aa9c4" stroke-width="3"/>' +
+    '<circle cx="20" cy="14.5" r="3.2" fill="#ffffff"/>' +
+    '<path d="M12 22 q8 7 16 0" stroke="#ffffff" stroke-width="3.4" fill="none" stroke-linecap="round"/>' +
+    '</svg>';
 
-  const activeEntry = getActiveModelEntry();
-  if (!activeEntry || !activeEntry.object) return;
-
-  const cameraAngle = getCameraAngleRelativeToObject(activeEntry.object);
-  lastHotspotCameraAngle = cameraAngle;
-
-  hotspots.forEach((hotspot) => {
-    if (hotspot.object !== activeEntry.object) {
-      hotspot.el.style.display = 'none';
-      return;
-    }
-
-    // ---- GREEN HOTSPOT TOGGLE ----
-    const isGreen = hotspot.el.dataset.variant === 'green';
-    if (isGreen && !greenHotspotsVisible) {
-      hotspot.el.style.display = 'none';
-      return;
-    }
-
-    if (!isAngleInRange(cameraAngle, hotspot.minAngle, hotspot.maxAngle)) {
-      hotspot.el.style.display = 'none';
-      return;
-    }
-
- _worldPos.copy(hotspot.localPosition).add(hotspotOffset).applyMatrix4(hotspot.object.matrixWorld);
-    _projected.copy(_worldPos).project(camera);
-
-    if (_projected.z > 1) {
-      hotspot.el.style.display = 'none';
-      return;
-    }
-
-const screenX = (_projected.x * 0.5 + 0.5) * window.innerWidth;
-const screenY = (-_projected.y * 0.5 + 0.5) * window.innerHeight;
-
-    hotspot.el.style.display = 'block';
-    hotspot.el.style.left = `${screenX}px`;
-    hotspot.el.style.top = `${screenY}px`;
-  });
-}
-
-
-
-function buildHotspotRangeControls() {
-    if (!hotspotRangeControlsEl) return;
-
-    hotspotRangeControlsEl.innerHTML = '';
-    hotspotRangeRows.clear();
-
-    const activeEntry = getActiveModelEntry();
-    if (!activeEntry) return;
-
-    const relevantHotspots = hotspots.filter(h => h.object === activeEntry.object);
-
-    relevantHotspots.forEach((hotspot) => {
-
-        const row = document.createElement('div');
-        row.style.cssText = 'display:flex; align-items:center; gap:4px; margin:2px 0; font-weight:300; font-size:11px;';
-
-        const label = document.createElement('span');
-        label.textContent = hotspot.id;
-        label.style.cssText = 'flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;';
-        row.appendChild(label);
-
-        const minInput = document.createElement('input');
-        minInput.type = 'number';
-        minInput.min = '0';
-        minInput.max = '360';
-        minInput.step = '1';
-        minInput.value = hotspot.minAngle;
-        minInput.style.width = '48px';
-        row.appendChild(minInput);
-
-        const sep = document.createElement('span');
-        sep.textContent = '–';
-        row.appendChild(sep);
-
-        const maxInput = document.createElement('input');
-        maxInput.type = 'number';
-        maxInput.min = '0';
-        maxInput.max = '360';
-        maxInput.step = '1';
-        maxInput.value = hotspot.maxAngle;
-        maxInput.style.width = '48px';
-        row.appendChild(maxInput);
-
-        minInput.addEventListener('input', () => {
-            hotspot.minAngle = THREE.MathUtils.euclideanModulo(parseFloat(minInput.value) || 0, 360);
-            updateHotspots();
-        });
-
-        maxInput.addEventListener('input', () => {
-            hotspot.maxAngle = THREE.MathUtils.euclideanModulo(parseFloat(maxInput.value) || 0, 360);
-            updateHotspots();
-        });
-
-        hotspotRangeControlsEl.appendChild(row);
-        hotspotRangeRows.set(hotspot.id, {minInput, maxInput});
-
-    });
-
-}
-
-
-// -------------------------------------------------------------------
-// The camera controls code has been moved inside init() (see below)
-// to ensure `controls` exists before we attach event listeners.
-// -------------------------------------------------------------------
-
-// Await the final-mode flag before anything else starts up. init() reads
-// modelEnabled to decide which boats to fetch, and the input handlers read
-// mouseRotationAllowZoom / keyboardMovementEnabled, so all three need to be
-// settled before any of these are called.
+// ----------------------------------------------------------------------------
+// Bootstrap
+// ----------------------------------------------------------------------------
 (async function bootstrap() {
+    initRenderer();
+    initUI();
+    initDebugState();          // seed defaults, then apply saved (if any)
+    buildDebugPanel();         // reads whatever state we ended up with
 
-    await applyFinalModeOverrides();
+    await loadModels();
+    renderLayerPanel();        // fill the "Layers" section of the debug panel
+    fitShadowCameras();
+addGroundPlane();
 
-    initLoadingOverlay();
-    initSwitchOverlay();       // ← moved up here, before init()
-    await init();
+    indexParts();
+    buildHotspots();
 
-    initLightControls();
-    initDrawer();
+    flow = new StepFlow(CONFIG.steps, {startId: CONFIG.startStep, onChange: onStepChange});
+    flow.validate({parts: CONFIG.parts, hotspots: CONFIG.hotspots})
+        .forEach((p) => console.warn(`[steps] ${p}`));
+
+    $('loading-overlay').style.display = 'none';
+    flow.start();
+
+    renderer.setAnimationLoop(animate);
     initServerSentEvents();
-    initKeyboardControls();
-    initScreensaver();
-    initToggleButtons();
-    initDebugOverlay();
-    initHotspotEngine();
-    initHotspotOverlay();
-    initConnectionWarning();
-    // initSwitchOverlay();   ← remove from here
-    await initTrackingControls();
-    initGreenToggle();
-    initMouseRotationToggle();
-    initLogoClick();
-    initHotspotPlacementMode();
-    // initRotationButtons();
-initGhostToggle();
 })();
 
-// Queries the backend for --final mode and, if enabled, overrides the three
-// client-side flags that control the kiosk presentation:
-//   • every model is enabled (modelEnabled all true)
-//   • OrbitControls zoom is locked off while mouse-rotation mode is active
-//   • WASD/arrow-key camera movement is disabled
-// Runs BEFORE any other init so model loading, controls, and input handlers
-// all see the final values from the very first frame.
-async function applyFinalModeOverrides() {
+function initRenderer() {
+    scene = new THREE.Scene();
+const BG_COLOR = 0xe4eaec;                       // match the lit colour of the floor
+scene.background = new THREE.Color(BG_COLOR);
+scene.fog = new THREE.Fog(BG_COLOR, 30, 300);    // fades the plane's far edge into the background
+    modelRoot.scale.setScalar(MODEL_SCALE);
+    scene.add(modelRoot);
 
-    try {
+    camera = new THREE.PerspectiveCamera(45, 1, 0.1, 2000);
+    camera.position.set(-6, 4, 7);
+    scene.add(camera);                               // required for the camera light
 
-        const res = await fetch('/api/final');
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    renderer = new THREE.WebGLRenderer({antialias: true});
+    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 0.9;
+    stageEl.prepend(renderer.domElement);
 
-        const data = await res.json();
+    controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.minDistance = 0.1 * MODEL_SCALE;
+    controls.maxDistance = 1000;                     // large enough for the extended debug distance slider
+    setControlsEnabled(false);
 
-        if (data && data.final) {
+    // ---- Lights (restored from the old version) ----------------------------
+    scene.add(new THREE.AmbientLight(0xffffff, 1.325));
 
-            console.log('FINAL mode active — overriding client settings');
-
-            finalModeActive = true;              // ← read by init() when it builds controls
-            modelEnabled = modelEnabled.map(() => true);
-            mouseRotationAllowZoom = false;
-                cameraZoomEnabled = false;          // <-- add this
-            keyboardMovementEnabled = false;
-
-        } else {
-
-        }
-
-    } catch (e) {
-
-        // If the backend can't be reached, fall back to the defaults declared at
-        // the top of the file rather than blocking startup.
-        console.warn('Could not query /api/final — using default settings:', e);
-
-    }
-
-}
-
-// ============================================================================
-//                              FUNCTION DEFINITIONS
-// ============================================================================
-
-function initServerSentEvents() {
-
-    const eventSource = new EventSource('/stream');
-
-    eventSource.onmessage = function (event) {
-
-        // While mouse rotation mode is active, ignore commands from the
-        // /stream route entirely — the mouse is in control of the camera,
-        // not the encoder-driven model yaw.
-        if (mouseRotationEnabled) return;
-
-        console.log('New markers detected:', event.data);
-
-        if (event.data && event.data !== "[]") {
-
-            const yawDegrees = parseFloat(event.data.replace("[", "").replace("]", ""));
-            targetYaw = THREE.MathUtils.degToRad(yawDegrees);
-
-        }
-
+    const shadowSize = 4 * MODEL_SCALE;              // tight fit; raise to 8 if shadows clip
+    const shadowCam = {
+        left: -shadowSize, right: shadowSize,
+        top: shadowSize, bottom: -shadowSize,
+        near: 0.5, far: 40 * MODEL_SCALE,
     };
 
-    eventSource.addEventListener('encoder', function () {
-        resetScreensaverTimer();
+    // Key light
+    keyLight = new THREE.DirectionalLight(0xffffff, 4);
+    keyLight.position.set(5.5, 6.5, -3).multiplyScalar(MODEL_SCALE);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(4096, 4096);
+    Object.assign(keyLight.shadow.camera, shadowCam);
+    keyLight.shadow.bias = -0.0005;
+    keyLight.shadow.normalBias = 0.02 * MODEL_SCALE;
+    scene.add(keyLight);
+
+    // Fill light (strong, +x side, casts shadows)
+    fillLight = new THREE.DirectionalLight(0xd6d6d6, 6.5);
+    fillLight.position.set(4.8, 3, 7.7).multiplyScalar(MODEL_SCALE);
+    fillLight.castShadow = true;
+    fillLight.shadow.mapSize.set(4096, 4096);
+    Object.assign(fillLight.shadow.camera, shadowCam);
+    fillLight.shadow.bias = -0.0005;
+    fillLight.shadow.normalBias = 0.02 * MODEL_SCALE;
+    scene.add(fillLight);
+
+    // Dim cool rim light from the opposite side
+    const coolFill = new THREE.DirectionalLight(0x3a5a8f, 0.3);
+    coolFill.position.set(-6, 3, 5).multiplyScalar(MODEL_SCALE);
+    scene.add(coolFill);
+
+    // Camera light (follows the view; no shadows)
+    const cameraLight = new THREE.SpotLight(0xffffff, 8, 0, Math.PI / 4, 0.4, 1.5);
+    cameraLight.position.set(0, 0, 0.2);
+    cameraLight.castShadow = false;
+    const cameraLightTarget = new THREE.Object3D();
+    cameraLightTarget.position.set(0, 0, -1);
+    camera.add(cameraLight, cameraLightTarget);
+    cameraLight.target = cameraLightTarget;
+
+    // Keep the canvas matched to the grey stage (not the whole window).
+    new ResizeObserver(resize).observe(stageEl);
+    resize();
+}
+
+function fitShadowCameras() {
+    modelRoot.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(modelRoot);
+    // radius around the origin, so it still covers the model while it rotates
+    const R = new THREE.Vector3(
+        Math.max(Math.abs(box.min.x), Math.abs(box.max.x)),
+        Math.max(Math.abs(box.min.y), Math.abs(box.max.y)),
+        Math.max(Math.abs(box.min.z), Math.abs(box.max.z)),
+    ).length();
+
+    [keyLight, fillLight].forEach((l) => {
+        l.position.setLength(Math.max(l.position.length(), R * 1.5)); // keep light outside the model
+        const d = l.position.length();
+        Object.assign(l.shadow.camera, {
+            left: -R, right: R, top: R, bottom: -R,
+            near: Math.max(d - R, R * 0.01),
+            far: d + R,
+        });
+        l.shadow.camera.updateProjectionMatrix();
     });
+    refreshDebugRows();
+}
 
+function resize() {
+    const w = Math.max(1, stageEl.clientWidth);
+    const h = Math.max(1, stageEl.clientHeight);
+    renderer.setSize(w, h);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+}
+
+function setControlsEnabled(on) {
+    controls.enableRotate = on;
+    controls.enablePan = on;
+    controls.enableZoom = on;
 }
 
 
-function initKeyboardControls() {
+// ----------------------------------------------------------------------------
+// Models and parts
+// ----------------------------------------------------------------------------
+async function loadModels() {
+    const draco = new DRACOLoader();
+    draco.setDecoderPath(
+        'static/js/vendor/three/examples/jsm/libs/draco/gltf/'
+    );
+    draco.setDecoderConfig({type: 'js'});
 
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
+    const gltfLoader = new GLTFLoader()
+        .setCrossOrigin('anonymous')
+        .setDRACOLoader(draco);
 
-}
-function onKeyDown(event) {
+    const rhinoLoader = new Rhino3dmLoader();
+    rhinoLoader.setLibraryPath(
+        'static/js/vendor/three/examples/jsm/libs/rhino3dm/'
+    );
 
-    // Ignore key events fired while the user is typing in a number/text field
-    // (e.g. the debug overlay's hotspot-angle inputs) so N/M don't spin the
-    // model mid-edit.
-    const tag = event.target && event.target.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || (event.target && event.target.isContentEditable)) return;
+    const progress = CONFIG.models.map(() => 0);
 
-    if (!keyboardMovementEnabled) return;
+    const report = () => {
+        const pct = Math.round((progress.reduce((a, b) => a + b, 0) / progress.length) * 100);
+        $('loading-bar-fill').style.width = `${pct}%`;
+        $('loading-progress-text').textContent = `${pct}%`;
+    };
 
-    switch (event.code) {
+    await Promise.all(CONFIG.models.map(async (cfg, i) => {
+        try {
+            const is3dm = cfg.path.toLowerCase().endsWith('.3dm');
+            const loader = is3dm ? rhinoLoader : gltfLoader;
 
-        case 'ArrowUp':
-        case 'KeyW':
-            moveState.forward = true;
-            break;
-        case 'ArrowDown':
-        case 'KeyS':
-            moveState.backward = true;
-            break;
-        case 'ArrowLeft':
-        case 'KeyA':
-            moveState.left = true;
-            break;
-        case 'ArrowRight':
-        case 'KeyD':
-            moveState.right = true;
-            break;
-        case 'KeyQ':
-            moveState.down = true;
-            break;
-        case 'KeyE':
-            moveState.up = true;
-            break;
+            const loaded = await loader.loadAsync(cfg.path, (xhr) => {
+                progress[i] = xhr.total > 0 ? xhr.loaded / xhr.total : 0;
+                report();
+            });
 
-        // N / M — each *press* steps the model 45° (see ROTATION_STEP).
-        // `event.repeat` is true for OS key-repeat events that fire while
-        // the key is physically held, so we skip those — one physical press
-        // = one 45° step, not a burst. The existing lerp in
-        // updateModelRotations() smooths the motion to the new target.
-        case 'KeyN':
-            if (!event.repeat) targetYaw -= ROTATION_STEP;
-            break;
-        case 'KeyM':
-            if (!event.repeat) targetYaw += ROTATION_STEP;
-            break;
+            const root = loaded.scene ?? loaded;
 
-    }
+            root.userData.modelId = cfg.id;
+            if (is3dm) registerLayers(root, cfg.id);   // collect Rhino layers for the debug panel
 
-}
+            root.scale.setScalar(cfg.scale ?? 1);
+            if (cfg.position) root.position.set(...cfg.position);
 
-function onKeyUp(event) {
+            // Rotate -90° about X around the model's own centre.
+            // Measured after scale and position are set, before rotating.
+            const box = new THREE.Box3().setFromObject(root);
+            const c = box.getCenter(new THREE.Vector3());
+            const a = THREE.MathUtils.degToRad(-90);
+            root.rotation.x = a;
+            root.position.add(c.clone().sub(c.clone().applyAxisAngle(new THREE.Vector3(0, 1, 0), a)));
 
-    switch (event.code) {
+            root.traverse((node) => {
+                node.userData.modelId = cfg.id;
+                if (!node.isMesh) return;
 
-        case 'ArrowUp':
-        case 'KeyW':
-            moveState.forward = false;
-            break;
-        case 'ArrowDown':
-        case 'KeyS':
-            moveState.backward = false;
-            break;
-        case 'ArrowLeft':
-        case 'KeyA':
-            moveState.left = false;
-            break;
-        case 'ArrowRight':
-        case 'KeyD':
-            moveState.right = false;
-            break;
-        case 'KeyQ':
-            moveState.down = false;
-            break;
-        case 'KeyE':
-            moveState.up = false;
-            break;
+                node.castShadow = true;
+                node.receiveShadow = true;
 
-        // N / M need no cleanup — they act on keydown only, no held state.
+                const mats = Array.isArray(node.material) ? node.material : [node.material];
+                mats.forEach((m) => {
+                    if (!m) return;
+                    m.side = THREE.DoubleSide;
+                    if (!materialBaseline.has(m)) {
+                        materialBaseline.set(m, {
+                            transparent: !!m.transparent,
+                            opacity: m.opacity ?? 1,
+                            depthWrite: m.depthWrite,
+                        });
+                    }
+                });
+            });
 
-    }
-
+            modelRoot.add(root);
+        } catch (err) {
+            console.error(`Failed to load model "${cfg.id}" (${cfg.path}):`, err);
+        } finally {
+            progress[i] = 1;
+            report();
+        }
+    }));
 }
 
-function updateCameraMovement(delta) {
+// ----------------------------------------------------------------------------
+// Rhino layers (3dm)
+// Layers come from root.userData.layers; each object's attributes carry a
+// layerIndex. Brep objects load as groups, so the attributes may sit on an
+// ancestor of the mesh — we walk up to find them.
+// ----------------------------------------------------------------------------
+function registerLayers(root, modelId) {
+    const layers = root.userData.layers ?? [];
 
+    console.log(
+        `[layers] ${modelId}:`,
+        layers,
+        'sample attrs:',
+        root.children[0]?.userData?.attributes
+    );
 
-    if (!keyboardMovementEnabled) return;
-
-    if (!moveState.forward && !moveState.backward && !moveState.left &&
-        !moveState.right && !moveState.up && !moveState.down) return;
-
-    const distance = moveSpeed * delta;
-
-    // Get camera's forward and right directions, flattened so movement stays level
-    const forward = new THREE.Vector3();
-    camera.getWorldDirection(forward);
-    forward.y = 0;
-    forward.normalize();
-
-    const right = new THREE.Vector3();
-    right.crossVectors(forward, camera.up).normalize();
-
-    const moveVector = new THREE.Vector3();
-
-    if (moveState.forward) moveVector.add(forward);
-    if (moveState.backward) moveVector.sub(forward);
-    if (moveState.right) moveVector.add(right);
-    if (moveState.left) moveVector.sub(right);
-    if (moveState.up) moveVector.y += 1;
-    if (moveState.down) moveVector.y -= 1;
-
-    if (moveVector.lengthSq() > 0) {
-
-        moveVector.normalize().multiplyScalar(distance);
-
-        camera.position.add(moveVector);
-        controls.target.add(moveVector); // keep orbit target in sync so OrbitControls doesn't snap back
-
-    }
-
-}
-
-// Signed volume of a closed mesh — negative means its triangle winding is
-// inside-out relative to a normal, consistently-wound mesh.
-function getSignedVolume(geometry) {
-
-    const pos = geometry.attributes.position;
-    const index = geometry.index;
-    const p1 = new THREE.Vector3(), p2 = new THREE.Vector3(), p3 = new THREE.Vector3();
-    let volume = 0;
-
-    const triCount = index ? index.count : pos.count;
-
-    for (let i = 0; i < triCount; i += 3) {
-
-        const i1 = index ? index.getX(i) : i;
-        const i2 = index ? index.getX(i + 1) : i + 1;
-        const i3 = index ? index.getX(i + 2) : i + 2;
-
-        p1.fromBufferAttribute(pos, i1);
-        p2.fromBufferAttribute(pos, i2);
-        p3.fromBufferAttribute(pos, i3);
-
-        volume += p1.dot(p2.clone().cross(p3)) / 6;
-
-    }
-
-    return volume;
-
-}
-
-
-// Caches per-texture-image whether flattening was actually needed, so a texture
-// shared across multiple meshes/materials only gets sniffed once.
-const _alphaFlattenCache = new WeakMap();
-
-// Cheap transparency check — draws the image once at a small, fixed size (not
-// full resolution) and samples every pixel's alpha channel from that downscaled
-// copy. Full-size getImageData on a 2K/4K texture is itself not free, so this
-// keeps the check itself fast regardless of source resolution.
-function textureHasRealAlpha(img) {
-
-    const SAMPLE_SIZE = 32; // small enough to be near-instant, large enough to catch real alpha
-
-    const sampleCanvas = document.createElement('canvas');
-    sampleCanvas.width = SAMPLE_SIZE;
-    sampleCanvas.height = SAMPLE_SIZE;
-
-    const ctx = sampleCanvas.getContext('2d', {willReadFrequently: true});
-    ctx.drawImage(img, 0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
-
-    const data = ctx.getImageData(0, 0, SAMPLE_SIZE, SAMPLE_SIZE).data;
-
-    for (let i = 3; i < data.length; i += 4) {
-        if (data[i] < 255) return true; // found a non-opaque pixel
-    }
-
-    return false;
-
-}
-
-function flattenTextureAlpha(texture) {
-
-    if (!texture || !texture.image || !texture.image.width) return;
-
-    const img = texture.image;
-
-    if (_alphaFlattenCache.has(img)) {
-        if (!_alphaFlattenCache.get(img)) return; // already checked, no real alpha — skip
-    } else {
-
-        const hasAlpha = textureHasRealAlpha(img);
-        _alphaFlattenCache.set(img, hasAlpha);
-
-        if (!hasAlpha) return; // nothing to flatten — skip the full-size canvas entirely
-
-    }
-
-    // Only textures that actually had baked alpha reach this point.
-    const canvas = document.createElement('canvas');
-    canvas.width = img.width;
-    canvas.height = img.height;
-
-    const ctx = canvas.getContext('2d');
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, 0);
-
-    texture.image = canvas;
-    texture.needsUpdate = true;
-
-}
-
-
-
-// Flat/open geometry (railings, decals, thin panels) has no real "inside", so its
-// computed volume is just floating-point noise near zero — this checks whether the
-// volume is large enough relative to the mesh's size to be a meaningful signal at all.
-function isVolumeMeasurable(geometry, volume) {
-
-    if (!geometry.boundingSphere) geometry.computeBoundingSphere();
-    const radius = geometry.boundingSphere.radius;
-    const scaleReference = Math.pow(radius, 3);
-
-    return scaleReference > 0 && Math.abs(volume) / scaleReference > 0.01;
-
-}
-
-// Reverses triangle winding (swaps vertex 0 and 2 of every triangle) on any closed
-// mesh whose winding comes out inside-out — fixes disappearing faces caused by
-// inconsistent winding baked into the source model (mirrored geometry, bad exports, etc).
-// Skips open/flat geometry where "inside vs outside" isn't a meaningful concept.
-function fixInvertedWinding(object3D) {
-
-    object3D.traverse((node) => {
+    root.traverse((node) => {
 
         if (!node.isMesh) return;
 
-        const geometry = node.geometry;
-        const volume = getSignedVolume(geometry);
+        let n = node;
+        let idx;
 
-        if (!isVolumeMeasurable(geometry, volume)) {
-            console.log(`Skipping "${node.name}" — too flat/open to reliably tell if winding is inverted`);
+        while (n && idx === undefined) {
+            idx = n.userData?.attributes?.layerIndex;
+            n = n.parent;
+        }
+
+        if (idx === undefined) return;
+
+        const key = `${modelId}:${idx}`;
+
+        if (!layerInfo.has(key)) {
+            const l = layers[idx];
+
+            layerInfo.set(key, {
+                label: l?.name ?? `Layer ${idx}`,
+                color: l?.color,
+                rhinoVisible: l?.visible !== false,
+                meshes: new Set(),
+            });
+        }
+
+        node.userData.layerKey = key;
+
+        const info = layerInfo.get(key);
+
+        info.meshes.add(node);
+
+        // ----------------------------------------------------
+        // Safety net layer -> always use net texture
+        // ----------------------------------------------------
+        if (
+            info.label &&
+            info.label
+                .toLowerCase()
+                .includes('netze')
+        ) {
+
+            node.userData.isSafetyNet = true;
+
+            node.material = getSafetyNetMaterial();
+
+            console.log(
+                '[SafetyNet]',
+                node.name,
+                info.label
+            );
+        }
+
+        // ----------------------------------------------------
+        // Wall opening edges -> always red
+        // ----------------------------------------------------
+        if (
+            info.label &&
+            info.label
+                .toLowerCase()
+                .includes('absturzkante an wandöffnung')
+        ) {
+
+            node.userData.isWallHazard = true;
+
+            if (Array.isArray(node.material)) {
+
+                node.material = node.material.map((m) => {
+                    const clone = m.clone();
+                    clone.color.set('#e53935');
+                    return clone;
+                });
+
+            } else if (node.material) {
+
+                node.material = node.material.clone();
+                node.material.color.set('#e53935');
+            }
+
+            console.log(
+                '[WallHazard]',
+                node.name,
+                info.label
+            );
+        }
+    });
+}
+
+// Layer visibility sits on top of the step visibility.
+function applyLayerFilter() {
+    layerInfo.forEach(({meshes}, key) => {
+        const hidden = hiddenLayers.has(key);
+        meshes.forEach((m) => {
+            if (hidden) m.visible = false;
+            else if (!nodeGroups.has(m)) m.visible = true;   // step logic owns grouped nodes
+        });
+    });
+}
+
+function setLayerHidden(key, hidden) {
+    if (hidden) hiddenLayers.add(key); else hiddenLayers.delete(key);
+    if (currentStep) applyVisibility(currentStep);           // restore step state first
+    applyLayerFilter();
+    occludersDirty = true;
+}
+
+function renderLayerPanel() {
+    if (!layerSectionEl) return;
+    layerSectionEl.replaceChildren();
+    layerSectionEl.appendChild(section(`Layers (${layerInfo.size})`));
+
+    if (layerInfo.size === 0) {
+        const none = document.createElement('div');
+        none.textContent = 'no 3dm layers found – see console';
+        none.style.color = '#888';
+        layerSectionEl.appendChild(none);
+        return;
+    }
+
+    const boxes = [];
+    const setAll = (on) => {
+        layerInfo.forEach((_, key) => {
+            if (on) hiddenLayers.delete(key); else hiddenLayers.add(key);
+        });
+        boxes.forEach(({cb, key}) => { cb.checked = !hiddenLayers.has(key); });
+        if (currentStep) applyVisibility(currentStep);
+        applyLayerFilter();
+        occludersDirty = true;
+    };
+
+    layerSectionEl.appendChild(buttonRow([
+        {label: 'All', onClick: () => setAll(true)},
+        {label: 'None', onClick: () => setAll(false)},
+    ]));
+
+    layerInfo.forEach((info, key) => {
+        const row = document.createElement('label');
+        row.style.cssText = 'display:flex; align-items:center; gap:6px; margin:3px 0; cursor:pointer;';
+
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = !hiddenLayers.has(key);
+        cb.addEventListener('change', () => setLayerHidden(key, !cb.checked));
+        boxes.push({cb, key});
+
+        const sw = document.createElement('span');
+        const c = info.color;
+        sw.style.cssText = 'flex:0 0 10px; height:10px; border-radius:2px; border:1px solid #555;' +
+            `background:${c ? `rgb(${c.r},${c.g},${c.b})` : '#777'};`;
+
+        const name = document.createElement('span');
+        name.textContent = info.label + (info.rhinoVisible ? '' : '  (off in Rhino)');
+        name.style.cssText = 'flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;';
+
+        const count = document.createElement('span');
+        count.textContent = info.meshes.size;
+        count.style.color = '#888';
+
+        row.append(cb, sw, name, count);
+        layerSectionEl.appendChild(row);
+    });
+}
+
+
+
+// A parts pattern can be a string or an object:
+//   'model:<id>'     → the whole model file (matches by userData.modelId)
+//   {contains:'...'} → any node whose name contains this substring (case-insensitive)
+//   {re:'...'}       → a regular expression against the node name (case-insensitive)
+//   {layer:'...'}    → a regular expression against the Rhino layer name (meshes only)
+//   any other string → treated as a regular expression (as before)
+function compilePattern(p) {
+    if (p && typeof p === 'object') {
+        if (typeof p.layer === 'string') return {layer: new RegExp(p.layer, 'i')};
+        if (typeof p.re === 'string') return {re: new RegExp(p.re, 'i')};
+        if (typeof p.contains === 'string') return {contains: p.contains.toLowerCase()};
+        if (p.model) return {model: p.model};
+    }
+    if (typeof p === 'string' && p.startsWith('model:')) return {model: p.slice(6)};
+    return {re: new RegExp(p, 'i')};
+}
+
+function patternHit(p, node) {
+    const nodeName =
+        node.name ||
+        node.userData?.attributes?.name ||
+        '';
+
+    if (p.layer) {                       // Rhino layer name – meshes only (avoids parent/child nesting)
+        if (!node.isMesh) return false;
+        return p.layer.test(layerInfo.get(node.userData.layerKey)?.label ?? '');
+    }
+    if (p.model) return node.userData.modelId === p.model;
+    if (p.contains) return nodeName.toLowerCase().includes(p.contains);
+    return p.re.test(nodeName);
+}
+
+function collectMeshLeaves(node, out) {
+    if (node.isMesh) out.add(node);
+    for (const c of node.children) collectMeshLeaves(c, out);
+}
+
+// Maps every node (and its descendant meshes) to the part names it belongs to.
+function indexParts() {
+    const compiled = Object.entries(CONFIG.parts).map(([name, patterns]) => [
+        name,
+        patterns.map(compilePattern),
+    ]);
+
+    const counts = Object.fromEntries(compiled.map(([name]) => [name, 0]));
+
+    modelRoot.traverse((node) => {
+        if (node === modelRoot) return;
+        compiled.forEach(([name, patterns]) => {
+            const hit = patterns.some((p) => patternHit(p, node));
+            if (!hit) return;
+            if (!nodeGroups.has(node)) nodeGroups.set(node, new Set());
+            nodeGroups.get(node).add(name);
+            counts[name]++;
+            // Remember the actual mesh nodes so transparency can be applied
+            // even when a part pattern matched a parent (non-mesh) node.
+            if (!partNodes.has(name)) partNodes.set(name, new Set());
+            collectMeshLeaves(node, partNodes.get(name));
+        });
+    });
+
+    Object.entries(counts).forEach(([name, n]) => {
+        if (n === 0) console.warn(`[parts] "${name}" matched no nodes — press L for node names, or check the "[layers]" console line / debug panel for layer names`);
+    });
+}
+
+let safetyNetMaterial = null;
+
+function getSafetyNetMaterial() {
+
+    if (safetyNetMaterial) return safetyNetMaterial;
+
+    const tex = new THREE.TextureLoader().load(
+        'static/img/construction_net.png'
+    );
+
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+
+    safetyNetMaterial = new THREE.MeshStandardMaterial({
+        map: tex,
+        transparent: true,
+        alphaTest: 0.5,
+        side: THREE.DoubleSide,
+        roughness: 0.9,
+    });
+
+    return safetyNetMaterial;
+}
+
+function applyVisibility(step) {
+    const showAll = step.visible === undefined || step.visible === 'all';
+    const shown = new Set(showAll ? [] : step.visible);
+    const hidden = new Set(step.hidden ?? []);
+
+    nodeGroups.forEach((groups, node) => {
+        const names = [...groups];
+        let visible = showAll || names.some((g) => shown.has(g));
+        if (names.some((g) => hidden.has(g))) visible = false;
+        node.visible = visible;
+    });
+}
+
+// Transparent parts ---------------------------------------------------------
+// step.transparent: { partName: opacity, 'model:<id>': opacity }  (opacity 0..1)
+// Omitted / empty → every material is restored to its authored transparency.
+
+function applyTransparency(step) {
+    // First restore every previously-matched mesh to its authored material.
+    partNodes.forEach((meshes) => meshes.forEach((n) => setMeshTransparency(n, null)));
+
+    const spec = step.transparent;
+    if (!spec) return;
+
+    Object.entries(spec).forEach(([key, raw]) => {
+        const opacity = THREE.MathUtils.clamp(Number(raw ?? 1), 0, 1);
+
+        if (key.startsWith('model:')) {
+            const id = key.slice(6);
+            modelRoot.traverse((n) => {
+                if (n.isMesh && n.userData.modelId === id) setMeshTransparency(n, opacity);
+            });
             return;
         }
 
-        if (volume >= 0) return; // already correctly wound
+        const meshes = partNodes.get(key);
+        if (!meshes || meshes.size === 0) {
+            console.warn(`[transparent] unknown part "${key}" (no meshes matched)`);
+            return;
+        }
+        meshes.forEach((n) => setMeshTransparency(n, opacity));
+    });
+}
 
-        console.log(`Fixing inverted winding on mesh "${node.name}" (material: ${node.material.name || 'unnamed'})`);
+// Tint ------------------------------------------------------------------------
+// step.tint: { partName: '#rrggbb' }. Runs AFTER applyTransparency(), which has
+// already restored every part mesh to its authored material, so nothing needs
+// to be undone here. Shared materials are cloned once per colour (cached).
+function applyTint(step) {
+    const spec = step.tint;
+    if (!spec) return;
 
-        if (geometry.index) {
+    Object.entries(spec).forEach(([key, hex]) => {
+        const meshes = partNodes.get(key);
+        if (!meshes || meshes.size === 0) {
+            console.warn(`[tint] unknown part "${key}" (no meshes matched)`);
+            return;
+        }
+        meshes.forEach((n) => setMeshTint(n, hex));
+    });
+}
 
-            const arr = geometry.index.array;
-            for (let i = 0; i < arr.length; i += 3) {
-                const tmp = arr[i];
-                arr[i] = arr[i + 2];
-                arr[i + 2] = tmp;
+function setMeshTint(node, hex) {
+
+    if (!node.isMesh) return;
+
+    if (node.userData.isSafetyNet) {
+        return;
+    }
+
+    if (node.userData.isWallHazard) {
+        return;
+    }
+
+    const wasArray = Array.isArray(node.material);
+    const mats = wasArray ? node.material : [node.material];
+    const origs = origMaterials.get(node) ?? mats;
+
+    const next = mats.map((m) => {
+        if (!m || !m.color) return m;
+        if (!origs.includes(m)) {                       // already a private clone → tint in place
+            m.color.set(hex);
+            m.needsUpdate = true;
+            return m;
+        }
+        let byHex = tintCache.get(m);
+        if (!byHex) tintCache.set(m, (byHex = new Map()));
+        if (!byHex.has(hex)) {
+            const c = m.clone();
+            c.color.set(hex);
+            byHex.set(hex, c);
+        }
+        return byHex.get(hex);
+    });
+    node.material = wasArray ? next : next[0];
+}
+
+
+function setMeshTransparency(node, opacity) {
+    if (!node.isMesh) return;
+    const mats = Array.isArray(node.material) ? node.material : [node.material];
+
+    // Remember the node's authored materials so we can restore / re-clone later.
+    if (!origMaterials.has(node)) origMaterials.set(node, mats.slice());
+    const origs = origMaterials.get(node);
+
+    mats.forEach((m, i) => {
+        const orig = origs[i] ?? m;
+        const base = materialBaseline.get(orig) ?? {transparent: false, opacity: 1, depthWrite: true};
+
+        // Point this node's material slot at `mat`, keeping single vs. array.
+        const setSlot = (mat) => {
+            if (origs.length === 1) {
+                node.material = mat;
+            } else {
+                const cur = Array.isArray(node.material) ? node.material.slice() : [node.material];
+                cur[i] = mat;
+                node.material = cur;
             }
-            geometry.index.needsUpdate = true;
+        };
 
+        if (opacity == null) {
+            // Restore the node's own authored material so other parts stay untouched.
+            setSlot(orig);
+            orig.transparent = base.transparent;
+            orig.opacity = base.opacity;
+            orig.depthWrite = base.depthWrite;
+            orig.needsUpdate = true;
+        } else if (opacity < 1) {
+            let mat = m;
+            // If this node still points at a shared/original material, detach it
+            // with a private clone so this part's transparency can't leak to others.
+            if (origs.includes(m)) {
+                mat = m.clone();
+                setSlot(mat);
+            }
+            mat.transparent = true;
+            mat.opacity = opacity;
+            mat.depthWrite = false;      // avoid sorting artifacts on see-through parts
+            mat.needsUpdate = true;
         } else {
-
-            for (const attr of Object.values(geometry.attributes)) {
-
-                const itemSize = attr.itemSize;
-
-                for (let i = 0; i < attr.count; i += 3) {
-
-                    const a = i * itemSize, c = (i + 2) * itemSize;
-
-                    for (let k = 0; k < itemSize; k++) {
-                        const tmp = attr.array[a + k];
-                        attr.array[a + k] = attr.array[c + k];
-                        attr.array[c + k] = tmp;
-                    }
-
-                }
-
-                attr.needsUpdate = true;
-
+            // Fully opaque requested → drop the transparency.
+            if (origs.includes(m)) {
+                setSlot(orig);
+                orig.transparent = base.transparent;
+                orig.opacity = base.opacity;
+                orig.depthWrite = base.depthWrite;
+                orig.needsUpdate = true;
+            } else {
+                // Already detached; reuse this node's private copy, made opaque again.
+                m.transparent = base.transparent;
+                m.opacity = base.opacity;
+                m.depthWrite = base.depthWrite;
+                m.needsUpdate = true;
             }
-
         }
-
-        geometry.computeVertexNormals(); // normals must be recomputed to match the corrected winding
-
     });
-
 }
 
-// Loads "<folder>/<folderAndFile>.gltf" via GLTFLoader.
-async function loadBoatModel({gltfLoader, folderPath, folderAndFile, onProgress}) {
+// ----------------------------------------------------------------------------
+// Steps
+// ----------------------------------------------------------------------------
+function onStepChange(step) {
+    if (freeMode) setFreeMode(false);
+    closeHotspotOverlay();
+    closeInfoBox();
 
-    const gltfPath = `${folderPath}${folderAndFile}.gltf`;
-
-    const gltf = await new Promise((resolve, reject) => {
-
-        gltfLoader.load(
-            gltfPath,
-            resolve,
-            (xhr) => onProgress(xhr.total > 0 ? xhr.loaded / xhr.total : 0),
-            reject
-        );
-
-    });
-
-    return gltf.scene;
-
+    currentStep = step;
+    applyVisibility(step);
+    applyLayerFilter();          // debug layer toggles stay on top of the step logic
+    applyTransparency(step);
+    applyTint(step);
+    occludersDirty = true;       // visibility / transparency changed → rebuild occluder list
+    updateScreensaver(step);
+    renderActions(step);
+    setActiveHotspots(step.hotspots ?? []);
+    updateNav();
 }
 
-async function init() {
-// Set the camera position above the model and pointing downwards to center on the model
-    camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 2000);
-    camera.position.copy(initialCameraPosition); // Set above the model (adjust height based on scale and size)
-    camera.rotation.set(-161.3, 43.3, -166.5); // Ensures it's looking at the center; adjust to the middle of your scene if needed
-    //camera.lookAt(0,0,0)
-// Scene setup
-    scene = new THREE.Scene();
-    scene.background = new THREE.Color(0xffffff); // white background — must match #model-switch-overlay's background in index.html
+function renderActions(step) {
+    actionsEl.replaceChildren();
 
-      hotspotLayer = document.getElementById('hotspot-layer');
-    statusTextEl = document.getElementById('status-text');
-    // Lights: moody via a very low, cool-tinted ambient (keeps shadows deep instead of
-    // washing them out) plus a strong warm key light with tight, high-res shadows, and
-    // a dim cool fill light so the shadow side doesn't go pure black.
-    // ambientLight/directionalLight variable names are unchanged — initLightControls()
-    // binds the light panel sliders to these specific variables.
-    ambientLight = new THREE.AmbientLight(0xffffff, 1.325); // slightly lower than before — a bit more contrast, darker shadows
-    //ambientLight.castShadow = true;
-    scene.add(ambientLight);
+    // Order: first main button, the six sub buttons, second main button.
+    const mains = (step.buttons ?? []).slice(0, 2);
+    const subs = step.subButtons ?? [];
+    const list = subs.length
+        ? [
+            ...mains.slice(0, 1).map((b) => [b, false]),
+            ...subs.map((b) => [b, true]),
+            ...mains.slice(1).map((b) => [b, false]),
+        ]
+        : mains.map((b) => [b, false]);
 
-    directionalLight = new THREE.DirectionalLight(0xffffff, 4); // warm, punchy key light
-    directionalLight.position.set(5.5, 6.5, -3); // low, angled position for longer, more dramatic shadows
+    actionsEl.classList.toggle('has-sub', subs.length > 0);
 
-    directionalLight.castShadow = true;
+    list.forEach(([b, isSub]) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'step-btn' + (isSub ? ' step-btn-sub' : '');
 
-    // Higher-res, tightly-fitted shadow camera — sharp shadow edges read as more
-    // "cinematic" than the soft, low-res shadows the old wide/loose camera produced.
-    directionalLight.shadow.mapSize.width = 4096;
-    directionalLight.shadow.mapSize.height = 4096;
-    directionalLight.shadow.camera.left = -4;
-    directionalLight.shadow.camera.right = 4;
-    directionalLight.shadow.camera.top = 4;
-    directionalLight.shadow.camera.bottom = -4;
-    directionalLight.shadow.camera.near = 0.5;
-    directionalLight.shadow.camera.far = 30;
-    directionalLight.shadow.bias = -0.0005;
-directionalLight.shadow.normalBias = 0.02;
-// reduces shadow acne at this higher resolution
+        // `active` comes from the step, so the selection is exclusive by construction.
+        const active = !!step.active && b.id === step.active;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
 
-    scene.add(directionalLight);
-
-        directionalLight2 = new THREE.DirectionalLight(0xd6d6d6, 6.5); // warm, punchy key light
-    directionalLight2.position.set(4.8, 3, 7.7); // low, angled position for longer, more dramatic shadows
-    directionalLight2.castShadow = true;
-
-    // Higher-res, tightly-fitted shadow camera — sharp shadow edges read as more
-    // "cinematic" than the soft, low-res shadows the old wide/loose camera produced.
-    directionalLight2.shadow.mapSize.width = 4096;
-    directionalLight2.shadow.mapSize.height = 4096;
-    directionalLight2.shadow.camera.left = -4;
-    directionalLight2.shadow.camera.right = 4;
-    directionalLight2.shadow.camera.top = 4;
-    directionalLight2.shadow.camera.bottom = -4;
-    directionalLight2.shadow.camera.near = 0.5;
-    directionalLight2.shadow.camera.far = 30;
-    directionalLight2.shadow.bias = -0.0005; // reduces shadow acne at this higher resolution
-directionalLight2.shadow.normalBias = 0.02;
-    scene.add(directionalLight2);
-
-    lightVisual1 = createLightVisual(0xff5555);
-    lightVisual1.group.visible = debugOverlayVisible;
-    scene.add(lightVisual1.group);
-
-    lightVisual2 = createLightVisual(0x55aaff);
-    lightVisual2.group.visible = debugOverlayVisible;
-    scene.add(lightVisual2.group);
-    // Dim, cool rim/fill light from the opposite side — preserves some shadow-side
-    // detail and adds a bit of separation without flattening the contrast.
-    const fillLight = new THREE.DirectionalLight(0x3a5a8f, 0.3);
-    fillLight.position.set(-6, 3, 5);
-    scene.add(fillLight);
-
-    scene.add(camera);
-
-
-    //_______________________CAMERALIGHT START
-
-    cameraLight = new THREE.SpotLight(
-    0xffffff,          // color
-    8,                 // intensity — tune to taste
-    0,                 // distance: 0 = no cutoff
-    Math.PI / 4,       // angle: ~45° cone
-    0.4,               // penumbra: soft edge
-    1.5                // decay — higher = falls off faster
-);
-cameraLight.position.set(0, 0, 0.2); // nudge forward so it sits just past the lens
-cameraLight.castShadow = false;      // keep off — moving shadow maps are costly
-camera.add(cameraLight);
-
-const cameraLightTarget = new THREE.Object3D();
-cameraLightTarget.position.set(0, 0, -1); // 1 unit in front, in camera space
-camera.add(cameraLightTarget);
-cameraLight.target = cameraLightTarget;
-
-//____________________________CAMERA LIGHT END
-
-
-
-    const dracoLoader = new DRACOLoader();
-
-    dracoLoader.setDecoderPath('static/js/vendor/three/examples/jsm/libs/draco/gltf/'); // note the /gltf/ subfolder — that's the JS-based decoder variant, most compatible
-
-    dracoLoader.setDecoderConfig({type: 'js'}); // force JS decoder, skip WASM entirely
-    const gltfLoader = new GLTFLoader().setCrossOrigin('anonymous').setDRACOLoader(dracoLoader);
-    const boatCount = 9;
-
-    const availableModelFolders = await fetchAvailableModelFolders();
-
-    const modelsToLoad = []; // { folderAndFile, modelIndex }
-
-    for (let i = 1; i <= boatCount; i++) {
-
-        const modelIndex = i - 1;
-
-        if (!modelEnabled[modelIndex]) {
-            console.log(`Skipping Boot ${i} (disabled via modelEnabled)`);
-            continue;
-        }
-
-        modelsToLoad.push({folderAndFile: `Boot ${i}`, modelIndex});
-
-    }
-
-    // Variant index formula: boat i, variant v → index (i * 10 + v). Fixed
-    // and predictable regardless of load order or which variants exist, so
-    // hotspotDefinitions can be hardcoded per variant (e.g. hotspotDefinitions[31]
-    // for "Boot 3_1") without it shifting as folders are added/removed.
-    for (let i = 1; i <= boatCount; i++) {
-
-        if (!modelEnabled[i - 1]) continue; // base boat disabled — skip its variants too
-
-        const variants = getVariantFoldersForBoat(availableModelFolders, i);
-
-        variants.forEach((folderAndFile) => {
-
-            const match = folderAndFile.match(/_(\d+)$/);
-            const variantNumber = match ? parseInt(match[1], 10) : 1;
-            const modelIndex = i * 10 + variantNumber;
-
-            modelsToLoad.push({folderAndFile, modelIndex});
-
-        });
-
-    }
-
-    // ---- "Extra" model — always loaded in full, independent of modelEnabled ----
-    modelsToLoad.push({folderAndFile: EXTRA_MODEL_FOLDER_NAME, modelIndex: EXTRA_MODEL_BASE_INDEX});
-
-    const extraVariants = getVariantFoldersForBase(availableModelFolders, EXTRA_MODEL_FOLDER_NAME);
-
-    extraVariants.forEach((folderAndFile) => {
-
-        const match = folderAndFile.match(/_(\d+)$/);
-        const variantNumber = match ? parseInt(match[1], 10) : 1;
-        const modelIndex = EXTRA_MODEL_BASE_INDEX + variantNumber;
-
-        modelsToLoad.push({folderAndFile, modelIndex});
-
-    });
-
-    const enabledCount = modelsToLoad.length;
-    let modelsLoadedSoFar = 0;
-
-
-const CONCURRENCY = 4; // tune to your bandwidth/decode headroom — start at 3-4
-
-async function loadOneModel({folderAndFile, modelIndex}) {
-
-    const folderPath = `static/models/${folderAndFile}/`;
-
-    try {
-
-        const model = await loadBoatModel({
-            gltfLoader,
-            folderPath,
-            folderAndFile,
-            onProgress: (fileProgress) => updateLoadingProgress({
-                fileName: folderAndFile,
-                fileProgress,
-                modelsLoaded: modelsLoadedSoFar,
-                modelsTotal: enabledCount
-            })
-        });
-
-        fixInvertedWinding(model);
-
-        model.traverse((node) => {
-            if (node.isMesh) {
-                node.castShadow = true;
-                node.receiveShadow = true;
+        if (!isSub) {
+            const icon = document.createElement('span');
+            icon.className = 'step-btn-icon';
+            if (b.icon) {
+                const img = document.createElement('img');
+                img.src = b.icon;
+                img.alt = '';
+                icon.appendChild(img);
+            } else {
+                icon.innerHTML = SHIELD_SVG;   // constant string, not user data
             }
-        });
-
-        model.scale.setScalar(0.03);
-
-        const pivot = new THREE.Group();
-        pivot.add(model);
-        scene.add(pivot);
-        registerHotspotsForModel(modelIndex, pivot);
-
-        if (modelIndex >= EXTRA_MODEL_BASE_INDEX) {
-            registerExtraModel(modelIndex, folderAndFile, pivot);
-            console.log("EXTRAEXTRAEXTRA");
-        } else {
-            registerToggleableModel(modelIndex, folderAndFile, pivot);
+            btn.appendChild(icon);
         }
-
-    } catch (error) {
-
-        console.error(`Failed to load model for ${folderAndFile}:`, error);
-
-    } finally {
-
-        modelsLoadedSoFar++;
-
-        updateLoadingProgress({
-            fileName: folderAndFile,
-            fileProgress: 1,
-            modelsLoaded: modelsLoadedSoFar,
-            modelsTotal: enabledCount
-        });
-
-    }
-
-}
-
-// Keeps CONCURRENCY loads in flight instead of loading all boats one at a time.
-async function runWithConcurrencyLimit(items, limit, worker) {
-
-    const queue = [...items];
-
-    async function runNext() {
-        const item = queue.shift();
-        if (!item) return;
-        await worker(item);
-        await runNext();
-    }
-
-    const workers = Array.from({length: Math.min(limit, items.length)}, runNext);
-    await Promise.all(workers);
-
-}
-
-await runWithConcurrencyLimit(modelsToLoad, CONCURRENCY, loadOneModel);
-
-
-// Configure renderer to use shadow map
-    renderer = new THREE.WebGLRenderer({antialias: true});
-    renderer.setPixelRatio(window.devicePixelRatio);
-    renderer.setSize(window.innerWidth, window.innerHeight);
-    renderer.shadowMap.enabled = true; // Enable shadow maps
-
-    renderer.shadowMap.type = THREE.PCFShadowMap;
-
-    renderer.toneMapping = THREE.ACESFilmicToneMapping; // filmic contrast curve — supports the moody look better than the flat linear default
-    renderer.toneMappingExposure = 0.9;
-
-    document.body.appendChild(renderer.domElement);
-
-   // const pmremGenerator = new THREE.PMREMGenerator(renderer);
-  //  scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
-
-
-// Setup controls
-    controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    controls.minDistance = 0.1;
-    controls.maxDistance = 10;
-    controls.target.set(0, 0, 0); // Ensure the orbit control target is centered at the model
-    controls.update();
-
-     controls.enableRotate = false;
-     controls.enableZoom = cameraZoomEnabled;   // <-- was implicitly OrbitControls' default (true)
-
-    // Kill two-finger pan in final mode. OrbitControls maps TOUCH.TWO to
-    // DOLLY_PAN, and the pan half of that gesture runs whenever enablePan is
-    // true — independent of enableZoom. Without this line, two-finger drag
-    // keeps shifting the camera even with every other gesture locked down.
-    if (finalModeActive) {
-        controls.enablePan = false;
-    }
-
-    // ----- CAMERA CONTROLS (X, Y, Target Y, Model Z) -----
-const camXSlider = document.getElementById('cam-pos-x');
-const camYSlider = document.getElementById('cam-pos-y');
-const camXVal = document.getElementById('cam-pos-x-val');
-const camYVal = document.getElementById('cam-pos-y-val');
-
-const camTargetYSlider = document.getElementById('cam-target-y');
-const camTargetYVal = document.getElementById('cam-target-y-val');
-
-const camModelZSlider = document.getElementById('cam-model-z');
-const camModelZVal = document.getElementById('cam-model-z-val');
-
-// Global variable to track model Z offset
-let currentModelZ = initialModelZ;
-
-// ----- Helper functions -----
-
-function setCameraX(x) {
-    if (!controls) return;
-    camera.position.x = x;
-    controls.update();
-    updateSliders();
-}
-
-function setCameraY(y) {
-    if (!controls) return;
-    camera.position.y = y;
-    controls.update();
-    updateSliders();
-}
-
-function setTargetY(y) {
-    if (!controls) return;
-    const deltaY = y - controls.target.y;
-    controls.target.y += deltaY;
-    camera.position.y += deltaY;
-    controls.update();
-    updateSliders();
-}
-
-function setModelZ(z) {
-    currentModelZ = z;
-    const activeEntry = getActiveModelEntry();
-    if (activeEntry && activeEntry.object) {
-        activeEntry.object.position.z = z;
-    }
-    updateSliders();
-}
-
-function updateSliders() {
-    if (!controls) return;
-
-    // Position sliders
-    camXSlider.value = camera.position.x;
-    camXVal.textContent = camera.position.x.toFixed(2);
-    camYSlider.value = camera.position.y;
-    camYVal.textContent = camera.position.y.toFixed(2);
-
-    // Target Y slider
-    camTargetYSlider.value = controls.target.y;
-    camTargetYVal.textContent = controls.target.y.toFixed(2);
-
-    // Model Z slider – read from the active model if available
-    const activeEntry = getActiveModelEntry();
-    const modelZ = (activeEntry && activeEntry.object) ? activeEntry.object.position.z : currentModelZ;
-    camModelZSlider.value = modelZ;
-    camModelZVal.textContent = modelZ.toFixed(2);
-}
-
-// Initial sync – using top‑level variables
-camera.position.copy(initialCameraPosition);
-controls.target.y = initialTargetY;
-controls.target.z = 0; // not used, but keep it 0
-controls.update();
-updateSliders();
-
-// ----- X position event -----
-camXSlider.addEventListener('input', () => {
-    const x = parseFloat(camXSlider.value);
-    setCameraX(x);
-});
-
-// ----- Y position event -----
-camYSlider.addEventListener('input', () => {
-    const y = parseFloat(camYSlider.value);
-    setCameraY(y);
-});
-
-// ----- Target Y event -----
-camTargetYSlider.addEventListener('input', () => {
-    const y = parseFloat(camTargetYSlider.value);
-    setTargetY(y);
-});
-
-// ----- Model Z event -----
-camModelZSlider.addEventListener('input', () => {
-    const z = parseFloat(camModelZSlider.value);
-    setModelZ(z);
-});
-
-// Keep sliders in sync when orbiting or panning with the mouse
-controls.addEventListener('change', updateSliders);
-// --------------------------------------------------------------
-
-    // Adjust with window resize
-    window.addEventListener('resize', onWindowResize);
-
-
-     // Simulate button 1 being pressed once everything is loaded and running,
-    // so the first model is selected and the status text reflects it.
-    selectModel(0);
-
-    // Preload hotspot media (images/videos/slideshows) and warm up every
-    // model's shaders/textures while the loading overlay is still covering
-    // the screen — so nothing has to fetch or compile for the first time
-    // later, when the person is actually watching.
-    updateLoadingProgress({
-        fileName: 'Hotspot-Medien',
-        fileProgress: 0,
-        modelsLoaded: enabledCount,
-        modelsTotal: enabledCount
-    });
-
-    await preloadAllHotspotMedia({
-        onProgress: (done, total) => {
-            loadingCurrentFileEl.textContent = `Hotspot-Medien (${done} / ${total})`;
-            const percent = total > 0 ? Math.round((done / total) * 100) : 100;
-            loadingBarFillEl.style.width = `${percent}%`;
-            loadingProgressTextEl.textContent = `${percent}%`;
-        }
-    });
-
-    warmUpAllModels({
-        onProgress: (done, total) => {
-            loadingCurrentFileEl.textContent = `Modelle vorbereiten (${done} / ${total})`;
-            const percent = total > 0 ? Math.round((done / total) * 100) : 100;
-            loadingBarFillEl.style.width = `${percent}%`;
-            loadingProgressTextEl.textContent = `${percent}%`;
-        }
-    });
-
-    hideLoadingOverlay(); // models, hotspot media, and GPU warm-up all done — hide the loading screen
-
-    renderer.setAnimationLoop(animate);
-
-
-
-}
-
-function onWindowResize() {
-
-    camera.aspect = window.innerWidth / window.innerHeight;
-    camera.updateProjectionMatrix();
-
-    renderer.setSize(window.innerWidth, window.innerHeight);
-
-}
-
-function animate() {
-
-    const rawDelta = clock.getDelta();
-    _frameAccumulator += rawDelta;
-
-    // Frame cap — if not enough real time has passed, skip this rAF tick
-    // entirely (no update, no draw, no GPU work). rAF will call us again.
-    const frameInterval = TARGET_FPS > 0 ? 1 / TARGET_FPS : 0;
-    if (frameInterval > 0 && _frameAccumulator < frameInterval) {
-        return;
-    }
-
-    // Cap delta so a long stall (tab backgrounded, GC pause, etc.) doesn't
-    // cause one gigantic jump when rendering resumes, then apply TIME_SCALE.
-    // With TIME_SCALE = 0.1 the scene animates at one-tenth real speed —
-    // record at normal capture rate, then speed the footage up 10× in edit.
-    const delta = Math.min(_frameAccumulator, 0.1) * TIME_SCALE;
-    _frameAccumulator = 0;
-
-    updateModelRotations(delta); // rotates every registered model toward targetYaw
-
-    updateCameraMovement(delta);
-    updateDebugOverlay();
-    updateHotspots();
-
-        if (debugOverlayVisible) {
-        updateLightVisual(lightVisual1, directionalLight);
-        updateLightVisual(lightVisual2, directionalLight2);
-    }
-
-    controls.update();
-    renderer.render(scene, camera);
-
-}
-
-function initScreensaver() {
-    screensaverEl = document.getElementById('screensaver');
-
-    screensaverImgA = document.createElement('img');
-    screensaverImgB = document.createElement('img');
-
-    [screensaverImgA, screensaverImgB].forEach((img) => {
-        img.classList.add('screensaver-image');
-        img.style.transition = `opacity ${screensaverCrossfadeDuration}ms ease-in-out`;
-        img.draggable = false;
-        screensaverEl.appendChild(img);
-    });
-
-    screensaverImgA.src = screensaverImages[0];
-    screensaverImgB.src = screensaverImages[1];
-    screensaverImgA.style.opacity = '1';
-    screensaverImgB.style.opacity = '0';
-
-    resetScreensaverTimer();
-
-    window.addEventListener('mousemove', resetScreensaverTimer);
-    window.addEventListener('mousedown', resetScreensaverTimer);
-    window.addEventListener('touchstart', resetScreensaverTimer);
-    window.addEventListener('keydown', resetScreensaverTimer);
-}
-
-function resetScreensaverTimer() {
-
-    if (screensaverActive) {
-        hideScreensaver();
-    }
-
-    clearTimeout(screensaverTimer);
-    screensaverTimer = setTimeout(showScreensaver, screensaverTimeout);
-
-}
-
-// True while the hotspot info overlay is on screen. The overlay is shown/hidden
-// purely via its inline display style ('flex' when open, 'none' when closed),
-// so that's what we check.
-function isHotspotOverlayOpen() {
-    return !!hotspotOverlayEl && hotspotOverlayEl.style.display !== 'none';
-}
-
-function showScreensaver() {
-
-    // Don't cover an open hotspot overlay — the person may be reading a long
-    // text or watching a video, and a screensaver on top of it would hide the
-    // close button and interrupt them. Re-arm the timer and wait instead.
-    if (isHotspotOverlayOpen()) {
-        resetScreensaverTimer();
-        return;
-    }
-
-    screensaverActive = true;
-    screensaverEl.style.display = 'flex';
-
-    // Always start on image 1, fully opaque, before beginning the hold/crossfade
-    // loop — snap instantly (no transition) so re-triggering never shows a stray
-    // fade from wherever the images were left last time.
-    screensaverImgA.style.transition = 'none';
-    screensaverImgB.style.transition = 'none';
-    screensaverImgA.style.opacity = '1';
-    screensaverImgB.style.opacity = '0';
-    void screensaverImgA.offsetHeight; // force layout so the transition removal "sticks" before re-enabling it
-    screensaverImgA.style.transition = `opacity ${screensaverCrossfadeDuration}ms ease-in-out`;
-    screensaverImgB.style.transition = `opacity ${screensaverCrossfadeDuration}ms ease-in-out`;
-
-    runScreensaverCycle(true); // true = currently showing image A
-
-    closeDrawer();
-    drawerToggleEl.classList.add('hidden');
-
-}
-
-// Alternates: hold current image → crossfade to the other → hold → crossfade back, etc.
-function runScreensaverCycle(showingA) {
-    clearTimeout(screensaverCycleTimer);
-
-    screensaverCycleTimer = setTimeout(() => {
-        if (!screensaverActive) return;
-
-        // Toggle opacities: if showingA is true, show B; otherwise show A
-        screensaverImgA.style.opacity = showingA ? '0' : '1';
-        screensaverImgB.style.opacity = showingA ? '1' : '0';
-
-        // No recursive call → cycle stops after this single transition
-    }, screensaverImageHoldTime);
-}
-
-
-function applyGhostToEntry(entry) {
-    if (!entry || !entry.object) return;
-
-    entry.materials.forEach((mat) => {
-        mat.opacity = ghostModeEnabled ? GHOST_OPACITY : 1;
-        // depthWrite off so the inside of the ghosted model stays visible
-        // instead of being hidden by its own outer surfaces.
-        mat.depthWrite = !ghostModeEnabled;
-        mat.needsUpdate = true;
-    });
-
-    // A transparent model would otherwise still cast a fully solid shadow.
-    entry.object.traverse((node) => {
-        if (node.isMesh) node.castShadow = !ghostModeEnabled;
-    });
-}
-
-function applyGhostToAllModels() {
-    toggleableModels.forEach(applyGhostToEntry);
-}
-
-function initGhostToggle() {
-    ghostToggleBtn = document.createElement('button');
-    ghostToggleBtn.id = 'ghost-toggle';
-    ghostToggleBtn.className = 'inactive';
-    ghostToggleBtn.title = 'Ghost-Modus';
-    ghostToggleBtn.textContent = '👻';
-    // Inline fallback styling — move to your CSS if you prefer, and
-    // adjust `top` so it doesn't overlap #mouse-rotation-toggle.
-    ghostToggleBtn.style.cssText = `
-        position: fixed;
-        top: 90px;
-        right: 20px;
-        width: 48px;
-        height: 48px;
-        border-radius: 50%;
-        border: none;
-        font-size: 22px;
-        cursor: pointer;
-        z-index: 50;
-        background: rgba(0, 0, 0, 0.55);
-        touch-action: manipulation;
-        transition: opacity 150ms ease;
-    `;
-
-    ghostToggleBtn.addEventListener('click', (event) => {
-        event.stopPropagation();
-        ghostModeEnabled = !ghostModeEnabled;
-        ghostToggleBtn.style.opacity = ghostModeEnabled ? '1' : '0.5';
-        applyGhostToAllModels();
-    });
-
-    ghostToggleBtn.style.opacity = '0.5';
-    document.body.appendChild(ghostToggleBtn);
-}
-
-function hideScreensaver() {
-
-    screensaverActive = false;
-    screensaverEl.style.display = 'none';
-
-    clearTimeout(screensaverCycleTimer);
-
-    drawerToggleEl.classList.remove('hidden');
-
-}
-
-function initLoadingOverlay() {
-
-    loadingOverlayEl = document.getElementById('loading-overlay');
-    loadingTitleEl = document.getElementById('loading-title');
-    loadingCurrentFileEl = document.getElementById('loading-current-file');
-    loadingBarFillEl = document.getElementById('loading-bar-fill');
-    loadingProgressTextEl = document.getElementById('loading-progress-text');
-    loadingOverallTextEl = document.getElementById('loading-overall-text');
-
-}
-
-function updateLoadingProgress({fileName, fileProgress, modelsLoaded, modelsTotal}) {
-
-    loadingCurrentFileEl.textContent = fileName;
-
-    const percent = Math.round(fileProgress * 100);
-    loadingBarFillEl.style.width = `${percent}%`;
-    loadingProgressTextEl.textContent = `${percent}%`;
-
-    loadingOverallTextEl.textContent = `Model ${modelsLoaded} / ${modelsTotal}`;
-
-}
-
-function hideLoadingOverlay() {
-
-    loadingOverlayEl.style.display = 'none';
-
-}
-
-// Registers an "Extra" model (or one of its variants) as an always-visible
-// layer that sits alongside whatever boat is currently active. Deliberately
-// does NOT go through toggleableModels/selectModel()'s visibility swap, and
-// doesn't touch the drawer buttons — it's not independently selectable.
-function registerExtraModel(index, name, object3D) {
-
-    const materials = applyStandardMaterialFixes(object3D);
-
-    extraModels[index] = {name, object: object3D, materials};
-
-    object3D.visible = true; // always on, regardless of which boat is active
-
-}
-
-function registerToggleableModel(index, name, object3D) {
-
-    const materials = applyStandardMaterialFixes(object3D);
-
-    const isFirstRegistered = !hasSetInitialActiveModel;
-
-toggleableModels[index] = {
-    name,
-    object: object3D,
-    materials,
-    texturesDisposed: false   // NEW
-};
-
-    object3D.visible = isFirstRegistered;
-
-    if (isFirstRegistered) {
-
-        hasSetInitialActiveModel = true;
-        activeModelIndex = index;
-
-    }
-
-    const btn = document.querySelector(`.model-toggle-btn[data-index="${index}"]`);
-    if (btn) {
-
-        const labelEl = btn.querySelector('.model-toggle-label');
-        const configEntry = buttonConfig[index];
-        if (labelEl) labelEl.textContent = (configEntry && configEntry.label) ? configEntry.label : name;
-
-        // ---- Per-button image (optional) ----
-        // If the config has an `image`, set it on the button's background <img>.
-        // Otherwise leave whatever icon the HTML template provides.
-        if (configEntry && configEntry.image) {
-            let iconEl = btn.querySelector('.model-toggle-icon');
-            if (!iconEl) {
-                iconEl = document.createElement('img');
-                iconEl.className = 'model-toggle-icon';
-                iconEl.alt = '';
-                iconEl.draggable = false;
-                btn.insertBefore(iconEl, btn.firstChild);
-            }
-            iconEl.src = configEntry.image;
-        }
-
-        btn.classList.remove('inactive');
-        btn.classList.toggle('active', isFirstRegistered);
-    }
-}
-
-
-// Switches the active model by covering the screen with an opaque overlay, hard-swapping
-// visibility underneath (no blending, so no white-wash from overlapping translucent
-// surfaces), then revealing. Hidden models keep rotating toward targetYaw the whole
-// time via updateModelRotations(), so whichever one appears is already facing correctly.
-function selectModel(index) {
-
-    const entry = toggleableModels[index];
-    if (!entry) return;
-
-    // If a video left a model mid-restore, flush it before we swap — otherwise
-    // the disposed model stays invisible and gets skipped by the visibility
-    // loop below (its texturesDisposed flag never clears).
-    restoreModelTextures(toggleableModels[activeModelIndex]);
-
-    if (index === activeModelIndex || switchInProgress) {
-
-        // Not actually switching (re-clicking the active model) — just make sure the
-        // button/status state is correct, no cover animation needed.
-        const btn = document.querySelector(`.model-toggle-btn[data-index="${index}"]`);
-        if (btn) {
-            btn.classList.remove('inactive');
-            btn.classList.add('active');
-        }
-
-        setStatusText(
-            (buttonConfig[index] && buttonConfig[index].statusText) ? buttonConfig[index].statusText : entry.name
-        );
-
-        return;
-
-    }
-
-    switchInProgress = true;
-    switchOverlayEl.style.opacity = '1';
-
-    setTimeout(() => {
-
-        // Screen is fully covered here — hard-swap visibility, no blending involved.
-       toggleableModels.forEach((otherEntry, otherIndex) => {
-            if (!otherEntry) return;
-            otherEntry.object.visible = (otherIndex === index);
-        });
-
-        // Which drawer button should appear active for the loaded model —
-        // for a base loaded via its variant's pink, this is the variant's
-        // button, so the drawer state stays consistent.
-        const activeBtnIndex = (activeButtonForModel[index] !== undefined)
-            ? activeButtonForModel[index]
-            : index;
-
-        document.querySelectorAll('.model-toggle-btn').forEach((btn) => {
-            const btnIndex = parseInt(btn.dataset.index, 10);
-            btn.classList.toggle('active', btnIndex === activeBtnIndex);
-            btn.classList.toggle('inactive', btnIndex !== activeBtnIndex);
-        });
-
-       activeModelIndex = index;
-
-       if (debugOverlayVisible) buildHotspotRangeControls(); // ← added
-
-// Apply the current model Z offset to the newly active model
-const newEntry = toggleableModels[index];
-if (newEntry && newEntry.object) {
-    newEntry.object.position.z = currentModelZ;
-}
-
-        setStatusText(
-            (buttonConfig[index] && buttonConfig[index].statusText) ? buttonConfig[index].statusText : entry.name
-        ); // <-- edit buttonConfig at the top to customize this per model
-
-        // Reveal on the next frame, so the browser paints the fully-covered
-        // state at least once before starting the fade-out transition.
-        requestAnimationFrame(() => {
-            switchOverlayEl.style.opacity = '0';
-        });
-
-    }, switchTransitionMs);
-
-    setTimeout(() => {
-        switchInProgress = false;
-    }, switchTransitionMs * 2);
-
-}
-
-function initSwitchOverlay() {
-
-    switchOverlayEl = document.getElementById('model-switch-overlay');
-
-}
-
-function initToggleButtons() {
-
-    document.querySelectorAll('.model-toggle-btn').forEach((btn) => {
-
-        btn.addEventListener('click', (event) => {
-
-            event.stopPropagation(); // prevent this click from also triggering the drawer's close-on-outside-click logic
-
-            const index = parseInt(btn.dataset.index, 10);
-            selectModel(index);
-
-        });
-
-    });
-
-}
-
-function initDebugOverlay() {
-
-    debugOverlayEl = document.getElementById('debug-overlay');
-    debugModelNameEl = document.getElementById('debug-model-name');
-    debugCamPosEl = document.getElementById('debug-cam-pos');
-    debugCamRotEl = document.getElementById('debug-cam-rot');
-    debugModelPosEl = document.getElementById('debug-model-pos');
-    debugModelRotEl = document.getElementById('debug-model-rot');
-
-    // Rotate-left/right buttons live in the HTML template (#rotate-left-btn /
-    // #rotate-right-btn) — each click steps targetYaw by ROTATION_STEP (45°),
-    // reusing the existing smooth lerp-based rotation in updateModelRotations()
-    // rather than snapping the model instantly.
-    document.getElementById('rotate-left-btn').addEventListener('click', () => {
-        targetYaw -= ROTATION_STEP;
-    });
-
-    document.getElementById('rotate-right-btn').addEventListener('click', () => {
-        targetYaw += ROTATION_STEP;
-    });
-
-    window.addEventListener('keydown', (event) => {
-
-        if (event.code === 'KeyH') {
-                   debugOverlayVisible = !debugOverlayVisible;
-            debugOverlayEl.style.display = debugOverlayVisible ? 'block' : 'none';
-            lightVisual1.group.visible = debugOverlayVisible;
-            lightVisual2.group.visible = debugOverlayVisible;
-            if (debugOverlayVisible) buildHotspotRangeControls(); // ← added
-        }
-
-    });
-
-    // ── Hotspot cam-angle readout — created exactly ONCE here. The render loop
-    // only updates its text content, never creates new elements. ──
-    const camAngleRow = document.createElement('div');
-    camAngleRow.innerHTML = '<strong>Hotspot cam angle:</strong> <span id="debug-cam-angle">—</span>';
-    debugOverlayEl.insertBefore(camAngleRow, debugOverlayEl.firstChild);
-    debugCamAngleEl = camAngleRow.querySelector('#debug-cam-angle');
-
-    // ── Hotspot marker offset sliders (three.js units) ──
-    const offsetBlock = document.createElement('div');
-    offsetBlock.id = 'hotspot-offset-controls';
-    offsetBlock.style.cssText = 'margin-top: 8px; padding-top: 6px; border-top: 1px solid rgba(255,255,255,0.25);';
-
-    function makeOffsetRow(axis, initialValue, onChange) {
-        const row = document.createElement('label');
-        row.style.cssText = 'display:flex; align-items:center; gap:6px; margin:2px 0; font-weight:300;';
 
         const label = document.createElement('span');
-        label.textContent = axis;
-        label.style.minWidth = '18px';
-        row.appendChild(label);
+        label.textContent = b.label;
+        btn.appendChild(label);
 
-        const slider = document.createElement('input');
-        slider.type = 'range';
-        slider.min = '-1';
-        slider.max = '1';
-        slider.step = '0.005';       // fine enough to nudge by half a centimetre
-        slider.value = String(initialValue);
-        slider.style.flex = '1';
-        slider.style.accentColor = '#00AC00';
-        row.appendChild(slider);
-
-        const valueEl = document.createElement('span');
-        valueEl.className = 'light-value';
-        valueEl.textContent = initialValue.toFixed(3);
-        row.appendChild(valueEl);
-
-        slider.addEventListener('input', () => {
-            const v = parseFloat(slider.value);
-            valueEl.textContent = v.toFixed(3);
-            onChange(v);
+        btn.addEventListener('click', () => {
+            if (b.next === flow.currentId) return;       // already there – no duplicate history entry
+            flow.goTo(b.next);
         });
-
-        offsetBlock.appendChild(row);
-        return {slider, valueEl};
-    }
-
-    makeOffsetRow('X', hotspotOffset.x, (v) => { hotspotOffset.x = v; });
-    makeOffsetRow('Y', hotspotOffset.y, (v) => { hotspotOffset.y = v; });
-    makeOffsetRow('Z', hotspotOffset.z, (v) => { hotspotOffset.z = v; });
-
-    const resetBtn = document.createElement('button');
-    resetBtn.textContent = 'Reset offsets';
-    resetBtn.className = 'rotate-btn';
-    resetBtn.style.marginTop = '4px';
-    resetBtn.style.width = '100%';
-    resetBtn.addEventListener('click', () => {
-        hotspotOffset.set(0, 0, 0);
-        offsetBlock.querySelectorAll('input[type="range"]').forEach((s) => { s.value = '0'; });
-        offsetBlock.querySelectorAll('.light-value').forEach((el) => { el.textContent = '0.000'; });
+        actionsEl.appendChild(btn);
     });
-    offsetBlock.appendChild(resetBtn);
-
-    debugOverlayEl.appendChild(offsetBlock);
-
-
 }
 
-function updateDebugOverlay() {
+function updateNav() {
+    prevBtn.disabled = !flow.canBack();
+    nextBtn.disabled = !flow.canForward();
+}
 
-    if (!debugOverlayVisible) return;
-
-    const activeEntry = getActiveModelEntry();
-
-    debugModelNameEl.textContent = activeEntry ? activeEntry.name : 'none';
-
-    debugCamPosEl.textContent = `x:${camera.position.x.toFixed(2)}  y:${camera.position.y.toFixed(2)}  z:${camera.position.z.toFixed(2)}`;
-    debugCamRotEl.textContent = `x:${THREE.MathUtils.radToDeg(camera.rotation.x).toFixed(1)}°  y:${THREE.MathUtils.radToDeg(camera.rotation.y).toFixed(1)}°  z:${THREE.MathUtils.radToDeg(camera.rotation.z).toFixed(1)}°`;
-
-    if (activeEntry) {
-
-        const obj = activeEntry.object;
-        debugModelPosEl.textContent = `x:${obj.position.x.toFixed(2)}  y:${obj.position.y.toFixed(2)}  z:${obj.position.z.toFixed(2)}`;
-        debugModelRotEl.textContent = `x:${THREE.MathUtils.radToDeg(obj.rotation.x).toFixed(1)}°  y:${THREE.MathUtils.radToDeg(obj.rotation.y).toFixed(1)}°  z:${THREE.MathUtils.radToDeg(obj.rotation.z).toFixed(1)}°`;
-
-    } else {
-
-        debugModelPosEl.textContent = '—';
-        debugModelRotEl.textContent = '—';
-
-    }
-
-    // Only the text is updated here — the element itself was created once in
-    // initDebugOverlay(). Guard against the case where initDebugOverlay hasn't
-    // run yet (shouldn't happen in practice, but cheap insurance).
-    if (debugCamAngleEl) {
-        debugCamAngleEl.textContent = (lastHotspotCameraAngle === null)
-            ? '—'
-            : `${lastHotspotCameraAngle.toFixed(1)}°`;
-    }
-
+// ----------------------------------------------------------------------------
+// Free camera
+// ----------------------------------------------------------------------------
+function setFreeMode(on) {
+    if (freeMode === on) return;
+    freeMode = on;
+    setControlsEnabled(on);
+    freeBtn.classList.toggle('active', on);
+    freeBtn.setAttribute('aria-pressed', String(on));
 }
 
 function lerpAngle(current, target, t) {
-
-    let delta = (target - current) % (Math.PI * 2);
-    if (delta > Math.PI) delta -= Math.PI * 2;
-    if (delta < -Math.PI) delta += Math.PI * 2;
-    return current + delta * t;
-
+    let d = (target - current) % (Math.PI * 2);
+    if (d > Math.PI) d -= Math.PI * 2;
+    if (d < -Math.PI) d += Math.PI * 2;
+    return current + d * t;
 }
 
-// Converts a light's Cartesian position into azimuth/elevation/radius, using the
-// same atan2(x, z) convention as getCameraAngleRelativeToObject() elsewhere in this
-// file, so "azimuth" reads consistently across the app.
-function positionToSpherical(position) {
-
-    const radius = position.length();
-    if (radius === 0) return {radius: 0, azimuthDeg: 0, elevationDeg: 0};
-
-    const elevationRad = Math.asin(THREE.MathUtils.clamp(position.y / radius, -1, 1));
-    const azimuthRad = Math.atan2(position.x, position.z);
-
-    return {
-        radius,
-        azimuthDeg: THREE.MathUtils.radToDeg(azimuthRad),
-        elevationDeg: THREE.MathUtils.radToDeg(elevationRad)
-    };
-
-}
-
-// Inverse of positionToSpherical() — rebuilds a Cartesian position from a
-// radius/azimuth/elevation triple. Used so dragging "rotation" sliders orbits the
-// light around the origin at its current distance instead of moving it in a line.
-function sphericalToPosition(radius, azimuthDeg, elevationDeg) {
-
-    const azimuthRad = THREE.MathUtils.degToRad(azimuthDeg);
-    const elevationRad = THREE.MathUtils.degToRad(elevationDeg);
-    const horizontalRadius = radius * Math.cos(elevationRad);
-
-    return new THREE.Vector3(
-        horizontalRadius * Math.sin(azimuthRad),
-        radius * Math.sin(elevationRad),
-        horizontalRadius * Math.cos(azimuthRad)
-    );
-
-}
-
-// A small sphere at the light's position plus a line out to its target (the origin —
-// our directional lights never set a custom .target) — shown only while the debug
-// overlay (H) is open, so it never appears in the normal kiosk view.
-function createLightVisual(color) {
-
-    const group = new THREE.Group();
-
-    const sphere = new THREE.Mesh(
-        new THREE.SphereGeometry(0.15, 12, 12),
-        new THREE.MeshBasicMaterial({color})
-    );
-    group.add(sphere);
-
-    const line = new THREE.Line(
-        new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
-        new THREE.LineBasicMaterial({color})
-    );
-    group.add(line);
-
-    return {group, sphere, line};
-
-}
-
-function updateLightVisual(visual, light) {
-
-    visual.sphere.position.copy(light.position);
-
-    const positions = visual.line.geometry.attributes.position;
-    positions.setXYZ(0, light.position.x, light.position.y, light.position.z);
-    positions.setXYZ(1, 0, 0, 0);
-    positions.needsUpdate = true;
-
-}
-
-
-function updateModelRotations(delta) {
-
-    const t = 1 - Math.exp(-rotationLerpSpeed * delta);
-
-    toggleableModels.forEach((entry) => {
-        if (!entry) return;
-        entry.object.rotation.y = lerpAngle(entry.object.rotation.y, targetYaw, t);
-    });
-
-    extraModels.forEach((entry) => {
-        if (!entry) return;
-        entry.object.rotation.y = lerpAngle(entry.object.rotation.y, targetYaw, t);
-    });
-
-}
-
-
-function initHotspotEngine() {
-
-    hotspotLayer = document.getElementById('hotspot-layer');
-
-}
-
-// Initialise the green toggle button – called after DOM is ready
-function initGreenToggle() {
-    greenToggleBtn = document.getElementById('green-hotspots-toggle');
-    if (!greenToggleBtn) {
-        console.warn('Green toggle button not found in DOM');
-        return;
-    }
-
-    // Set initial state (visible → green)
-    greenToggleBtn.classList.remove('inactive');
-
-    // Click handler
-    greenToggleBtn.addEventListener('click', () => {
-        greenHotspotsVisible = !greenHotspotsVisible;
-        greenToggleBtn.classList.toggle('inactive', !greenHotspotsVisible);
-        updateHotspots(); // apply immediately
-    });
-}
-
-
-function registerHotspot({id, object, localPosition, minAngle, maxAngle, label, variant, iconSrc, onClick}) {
-    const el = document.createElement('button');
-    el.className = 'hotspot-btn';
-    el.dataset.id = id;
-
-    // position and transform are now handled by CSS
-    // el.style.position = 'absolute';        // removed
-    // el.style.transform = 'translate(-50%, -50%)'; // removed
-
-    if (variant) {
-        if (!HOTSPOT_VARIANTS.includes(variant)) {
-            console.warn(`Hotspot "${id}" has unknown variant "${variant}" — falling back to default styling. Expected one of: ${HOTSPOT_VARIANTS.join(', ')}`);
-        } else {
-            el.classList.add(`hotspot-btn--${variant}`);
-            el.dataset.variant = variant;
-        }
-    }
-
-    if (iconSrc) {
-        const iconEl = document.createElement('img');
-        iconEl.className = 'hotspot-icon';
-        iconEl.src = iconSrc;
-        iconEl.alt = label || '';
-        iconEl.draggable = false;
-        el.appendChild(iconEl);
-    }
-
-    if (onClick) {
-        el.addEventListener('click', onClick);
-    }
-
-    hotspotLayer.appendChild(el);
-
-    hotspots.push({
-        id,
-        object,
-        localPosition: localPosition.clone(),
-        minAngle: THREE.MathUtils.euclideanModulo(minAngle, 360),
-        maxAngle: THREE.MathUtils.euclideanModulo(maxAngle, 360),
-        el
-    });
-}
-
-
-function unregisterHotspot(id) {
-
-    const index = hotspots.findIndex(h => h.id === id);
-    if (index === -1) return;
-
-    hotspots[index].el.remove();
-    hotspots.splice(index, 1);
-
-}
-
-// Computes the camera's current azimuthal angle (degrees, 0–360) around the given
-// object, measured in that object's OWN rotation frame — i.e. it already accounts
-// for the object's current rotation.y, so the angle stays meaningful as the model turns.
-function getCameraAngleRelativeToObject(object3D) {
-
-    const dx = camera.position.x - object3D.position.x;
-    const dz = camera.position.z - object3D.position.z;
-
-    const worldAngle = Math.atan2(dx, dz); // radians, 0 = facing +Z in world space
-    const localAngle = worldAngle - object3D.rotation.y; // subtract the model's own spin
-
-    return THREE.MathUtils.radToDeg(THREE.MathUtils.euclideanModulo(localAngle, Math.PI * 2));
-
-}
-
-// Range check that correctly handles wraparound (e.g. min:315, max:45 covers 315°→360°→45°)
-function isAngleInRange(angle, min, max) {
-
-    if (min <= max) return angle >= min && angle <= max;
-    return angle >= min || angle <= max;
-
-}
-
-
-function initHotspotPlacementMode() {
-
-    window.addEventListener('keydown', (event) => {
-        if (event.code === 'KeyP') {
-            placementModeActive = !placementModeActive;
-            console.log(`Hotspot placement mode: ${placementModeActive ? 'ON — click a model surface' : 'OFF'}`);
-        }
-    });
-
-    renderer.domElement.addEventListener('click', (event) => {
-
-        if (!placementModeActive) return;
-
-        placementMouse.x = (event.clientX / window.innerWidth) * 2 - 1;
-        placementMouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
-
-        placementRaycaster.setFromCamera(placementMouse, camera);
-
-        const occluders = toggleableModels
-            .filter(entry => entry && entry.object.visible)
-            .map(entry => entry.object);
-
-        const hits = placementRaycaster.intersectObjects(occluders, true);
-        if (hits.length === 0) return;
-
-        const hit = hits[0];
-
-        // Find which registered model this hit belongs to, so we can give local coords
-        const parentEntry = toggleableModels.find(entry => entry && entry.object.visible &&
-            hit.object.parent && entry.object.getObjectById(hit.object.id));
-
-        if (!parentEntry) return;
-
-        const localPos = parentEntry.object.worldToLocal(hit.point.clone());
-
-        // Suggest a starting angle range centered on wherever the camera is right now —
-        // widen/narrow this by hand afterward to taste.
-        const currentAngle = getCameraAngleRelativeToObject(parentEntry.object);
-        const suggestedMin = Math.round(THREE.MathUtils.euclideanModulo(currentAngle - 30, 360));
-        const suggestedMax = Math.round(THREE.MathUtils.euclideanModulo(currentAngle + 30, 360));
-
-        console.log(`Hotspot placement — model: "${parentEntry.name}"`);
-        console.log(`localPosition: new THREE.Vector3(${localPos.x.toFixed(3)}, ${localPos.y.toFixed(3)}, ${localPos.z.toFixed(3)})`);
-        console.log(`minAngle: ${suggestedMin}, maxAngle: ${suggestedMax}  (current camera angle: ${currentAngle.toFixed(1)}°)`);
-
-        // --- Material diagnostic dump — tells us exactly what's actually set on
-        // --- whatever mesh you clicked on, instead of guessing from screenshots. ---
-        const clickedMats = Array.isArray(hit.object.material) ? hit.object.material : [hit.object.material];
-        clickedMats.forEach((mat, i) => {
-            console.log(`Mesh "${hit.object.name}" material[${i}] ("${mat.name || 'unnamed'}"):`, {
-                type: mat.type,
-                transparent: mat.transparent,
-                opacity: mat.opacity,
-                depthWrite: mat.depthWrite,
-                depthTest: mat.depthTest,
-                side: mat.side, // 0 = FrontSide, 1 = BackSide, 2 = DoubleSide
-                blending: mat.blending,
-                alphaTest: mat.alphaTest,
-                transmission: mat.transmission,
-                hasMap: !!mat.map,
-                mapImageIsCanvas: mat.map ? (mat.map.image instanceof HTMLCanvasElement) : null,
-                vertexColors: mat.vertexColors,
-            });
-        });
-
-    });
-
-}
-
-
-function initHotspotOverlay() {
-    hotspotOverlayEl = document.getElementById('hotspot-overlay');
-    hotspotOverlayContentEl = document.getElementById('hotspot-overlay-content');
-    hotspotOverlayTitleEl = document.getElementById('hotspot-overlay-title');
-    hotspotOverlayTextEl = document.getElementById('hotspot-overlay-text');
-    hotspotOverlayImagesEl = document.getElementById('hotspot-overlay-images');
-
-    // ── TOP BAR (Title + Subtitle + Logo) — stays fixed, never scrolls ──
-    const topBar = document.createElement('div');
-    topBar.className = 'hotspot-overlay-topbar';
-    hotspotOverlayContentEl.insertBefore(topBar, hotspotOverlayTitleEl);
-
-    const titleBlock = document.createElement('div');
-    titleBlock.className = 'hotspot-overlay-titleblock';
-    topBar.appendChild(titleBlock);
-
-    titleBlock.appendChild(hotspotOverlayTitleEl); // moves title into the title block
-
-    hotspotOverlaySubtitleEl = document.createElement('div');
-    hotspotOverlaySubtitleEl.className = 'hotspot-overlay-subtitle hidden';
-    titleBlock.appendChild(hotspotOverlaySubtitleEl);
-
-    hotspotOverlayLogoEl = document.createElement('img');
-    hotspotOverlayLogoEl.className = 'hotspot-overlay-logo hidden';
-    hotspotOverlayLogoEl.alt = '';
-    hotspotOverlayLogoEl.draggable = false;
-    topBar.appendChild(hotspotOverlayLogoEl);
-
-     // ── SCROLL AREA (Text + Images scroll together) ──
-    hotspotOverlayScrollEl = document.createElement('div');
-    hotspotOverlayScrollEl.className = 'hotspot-overlay-scroll';
-    hotspotOverlayContentEl.insertBefore(hotspotOverlayScrollEl, hotspotOverlayTextEl);
-
-    hotspotOverlayScrollEl.appendChild(hotspotOverlayTextEl);   // moves text into the scroll wrapper
-    hotspotOverlayScrollEl.appendChild(hotspotOverlayImagesEl); // moves images into the scroll wrapper
-
-    // ── Deep dive buttons (bottom, absolute — unchanged) ──
-    deepDiveButtonsEl = document.createElement('div');
-    deepDiveButtonsEl.className = 'hotspot-deep-dive-buttons';
-    hotspotOverlayContentEl.appendChild(deepDiveButtonsEl);
-
-    // ── Hotspot icon (top-left badge, absolute — unchanged) ──
-    hotspotOverlayIconEl = document.createElement('img');
-    hotspotOverlayIconEl.className = 'hotspot-overlay-icon';
-    hotspotOverlayIconEl.alt = '';
-    hotspotOverlayIconEl.draggable = false;
-    hotspotOverlayIconEl.classList.add('hidden');
-    hotspotOverlayContentEl.insertBefore(hotspotOverlayIconEl, hotspotOverlayContentEl.firstChild);
-
-    document.getElementById('hotspot-overlay-close').addEventListener('click', closeHotspotOverlay);
-
-    hotspotOverlayEl.addEventListener('click', (event) => {
-        if (event.target === hotspotOverlayEl) closeHotspotOverlay();
-    });
-
-    window.addEventListener('keydown', (event) => {
-        if (event.code === 'Escape') closeHotspotOverlay();
-    });
-}
-
-
-function renderHotspotMedia(content) {
-    clearSlideshowAutoplay();
-    hotspotOverlayImagesEl.innerHTML = '';
-
-    if (content.video) {
-
-        // `video` may be a single string path OR an array of paths — the
-        // definitions use both shapes. Normalise so either works.
-        const videoSources = Array.isArray(content.video) ? content.video : [content.video];
-
-        videoSources.forEach((src) => {
-            const video = document.createElement('video');
-            video.className = 'hotspot-overlay-video';
-            video.src = src;
-            video.controls = true;
-            video.playsInline = true;
-            video.preload = 'metadata';
-
-            // Centre + size the video so it behaves like the images do, without
-            // relying on outer CSS existing. `margin: 0 auto` is the horizontal
-            // centring; max-height keeps it from running off-screen.
-            video.style.display = 'block';
-            video.style.margin = '0 auto';
-            video.style.width = '100%';
-            video.style.maxWidth = '100%';
-            video.style.height = 'auto';
-            video.style.maxHeight = '60vh';
-            video.style.objectFit = 'contain';
-
-            hotspotOverlayImagesEl.appendChild(video);
-
-            // ---- Dispose/restore hooks ----
-            // Dispose on play via the direct toggleableModels lookup — NOT
-            // getActiveModelEntry(), which can't find a model once it's been
-            // hidden by disposeModelTextures(). Restore calls use no argument
-            // and fall back to `currentlyDisposedEntry` for the same reason.
-            video.addEventListener('play', () => {
-                const entry = toggleableModels[activeModelIndex];
-                if (entry) disposeModelTextures(entry);
-            });
-
-            video.addEventListener('pause', () => {
-                restoreModelTextures();
-            });
-
-            video.addEventListener('ended', () => {
-                restoreModelTextures();
-            });
-
-            video.play().catch(() => {});
-        });
-
-    } else if (content.slideshow) {
-        renderSlideshow(content.slideshow);
-
-    } else {
-        (content.images || []).forEach((src) => {
+// ----------------------------------------------------------------------------
+// Hotspots
+// ----------------------------------------------------------------------------
+function buildHotspots() {
+    Object.entries(CONFIG.hotspots).forEach(([id, def]) => {
+        const el = document.createElement('button');
+        el.type = 'button';
+        el.className = 'hotspot-btn' + (def.kind ? ` hotspot-${def.kind}` : '');
+        el.dataset.id = id;
+        el.setAttribute('aria-label', def.title ?? id);
+
+        if (def.icon) {
             const img = document.createElement('img');
-            // All images now use `cover` — fills the container regardless of
-            // source format. No PNG/JPG distinction any more.
-            img.className = 'hotspot-overlay-image hotspot-overlay-image--cover';
-            img.src = src;
-            // Decode off the main thread and don't decode offscreen images at
-            // all — decoding a large image synchronously mid-scroll is a
-            // guaranteed dropped frame on touchscreens.
-            img.decoding = 'async';
-            img.loading = 'lazy';
-            hotspotOverlayImagesEl.appendChild(img);
-        });
-    }
-}
-
-
-// Fetches the list of available model folder names from the backend once —
-// the browser can't list a server directory on its own, so this is how we
-// discover "Boot N_1", "Boot N_2", etc. variant folders without hardcoding them.
-async function fetchAvailableModelFolders() {
-
-    try {
-        const res = await fetch('/api/list-models');
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return await res.json();
-    } catch (e) {
-        console.warn('Could not fetch model folder list — variant models (e.g. "Boot 1_1") will be skipped:', e);
-        return [];
-    }
-
-}
-
-// Given the full folder list and a base boat number (1-based), returns the
-// variant folder names belonging to that boat — e.g. for boatNumber=1:
-// "Boot 1_1", "Boot 1_2", ... — sorted numerically by their suffix.
-function getVariantFoldersForBoat(allFolders, boatNumber) {
-
-    const pattern = new RegExp(`^Boot ${boatNumber}_(\\d+)$`);
-
-    return allFolders
-        .map((name) => {
-            const match = name.match(pattern);
-            return match ? {name, suffix: parseInt(match[1], 10)} : null;
-        })
-        .filter(Boolean)
-        .sort((a, b) => a.suffix - b.suffix)
-        .map((entry) => entry.name);
-
-}
-
-
-async function fetchSlideshowImages(dirPath) {
-
-    try {
-        const res = await fetch(`/api/list-images?dir=${encodeURIComponent(dirPath)}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return await res.json();
-    } catch (e) {
-        console.error(`Failed to list images in "${dirPath}":`, e);
-        return [];
-    }
-
-}
-
-async function renderSlideshow(dirPath) {
-    const container = document.createElement('div');
-    container.className = 'hotspot-slideshow';
-
-    const loadingLabel = document.createElement('div');
-    loadingLabel.className = 'slideshow-loading';
-    loadingLabel.textContent = 'Lade Bilder...';
-    container.appendChild(loadingLabel);
-
-    hotspotOverlayImagesEl.appendChild(container);
-
-    const images = await fetchSlideshowImages(dirPath);
-
-    if (!container.isConnected) return;
-
-    loadingLabel.remove();
-
-    if (images.length === 0) {
-        const emptyLabel = document.createElement('div');
-        emptyLabel.className = 'slideshow-empty';
-        emptyLabel.textContent = 'Keine Bilder gefunden.';
-        container.appendChild(emptyLabel);
-        return;
-    }
-
-    let currentIndex = 0;
-
-    const imgWrapper = document.createElement('div');
-    imgWrapper.className = 'slideshow-image-wrapper';
-
-    const imgEl = document.createElement('img');
-    imgEl.className = 'slideshow-image';
-    imgEl.decoding = 'async';  // decode off the main thread — smoother slideshow advance
-    imgWrapper.appendChild(imgEl);
-
-    const prevBtn = document.createElement('button');
-    prevBtn.className = 'slideshow-nav-btn slideshow-nav-btn--prev';
-    prevBtn.setAttribute('aria-label', 'Previous image');
-    const prevIcon = document.createElement('img');
-    prevIcon.className = 'slideshow-nav-icon';
-    prevIcon.src = 'static/images/icons/chevron-left.svg';
-    prevIcon.alt = 'Previous image';
-    prevIcon.draggable = false;
-    prevBtn.appendChild(prevIcon);
-    imgWrapper.appendChild(prevBtn);
-
-    const nextBtn = document.createElement('button');
-    nextBtn.className = 'slideshow-nav-btn slideshow-nav-btn--next';
-    nextBtn.setAttribute('aria-label', 'Next image');
-    const nextIcon = document.createElement('img');
-    nextIcon.className = 'slideshow-nav-icon';
-    nextIcon.src = 'static/images/icons/chevron-right.svg';
-    nextIcon.alt = 'Next image';
-    nextIcon.draggable = false;
-    nextBtn.appendChild(nextIcon);
-    imgWrapper.appendChild(nextBtn);
-
-    container.appendChild(imgWrapper);
-
-    const controlsRow = document.createElement('div');
-    controlsRow.className = 'slideshow-controls';
-
-    const counterEl = document.createElement('span');
-    counterEl.className = 'slideshow-counter';
-    controlsRow.appendChild(counterEl);
-
-    const dotsWrapper = document.createElement('div');
-    dotsWrapper.className = 'slideshow-dots';
-    controlsRow.appendChild(dotsWrapper);
-
-    container.appendChild(controlsRow);
-
-    const dots = images.map((_, i) => {
-        const dot = document.createElement('button');
-        dot.className = 'slideshow-dot';
-        dot.addEventListener('click', () => {
-            showImage(i);
-            resetAutoplay();
-        });
-        dotsWrapper.appendChild(dot);
-        return dot;
-    });
-
-    function showImage(index) {
-        currentIndex = ((index % images.length) + images.length) % images.length;
-        imgEl.src = images[currentIndex];
-        counterEl.textContent = `${currentIndex + 1} / ${images.length}`;
-        dots.forEach((dot, i) => {
-            dot.classList.toggle('active', i === currentIndex);
-        });
-    }
-
-    function resetAutoplay() {
-        clearSlideshowAutoplay();
-        slideshowAutoplayTimer = setInterval(() => showImage(currentIndex + 1), SLIDESHOW_AUTOPLAY_MS);
-    }
-
-    prevBtn.addEventListener('click', () => {
-        showImage(currentIndex - 1);
-        resetAutoplay();
-    });
-    nextBtn.addEventListener('click', () => {
-        showImage(currentIndex + 1);
-        resetAutoplay();
-    });
-
-    showImage(0);
-    resetAutoplay();
-}
-
-
-function renderHotspotContent(content) {
-    if (!hotspotOverlayContentEl) return;
-
-    const hasText     = !!(content.text && content.text.trim().length > 0);
-    const hasImages   = !!(content.images && content.images.length > 0);
-    const hasVideo    = !!content.video;
-    const hasSlideshow = !!content.slideshow;
-
-    // Full-bleed modes:
-    //   • slideshow with no text  → slideshow fills overlay (existing behaviour)
-    //   • video with no text      → video fills overlay
-    //   • text-only (no other media) → text fills overlay
-    const slideshowFull = hasSlideshow && !hasText;
-    const videoFull     = hasVideo && !hasText;
-    const textFull      = hasText && !hasImages && !hasVideo && !hasSlideshow;
-
-    hotspotOverlayContentEl.classList.toggle('slideshow-full', slideshowFull);
-    hotspotOverlayContentEl.classList.toggle('video-full',     videoFull);
-    hotspotOverlayContentEl.classList.toggle('text-full',      textFull);
-
-    hotspotOverlayTitleEl.textContent = content.title || '';
-    renderHotspotText(content.text || '');
-
-    // Subtitle (optional)
-    if (content.subtitle) {
-        hotspotOverlaySubtitleEl.textContent = content.subtitle;
-        hotspotOverlaySubtitleEl.classList.remove('hidden');
-    } else {
-        hotspotOverlaySubtitleEl.textContent = '';
-        hotspotOverlaySubtitleEl.classList.add('hidden');
-    }
-
-    // Logo (optional)
-    if (content.logo) {
-        hotspotOverlayLogoEl.src = content.logo;
-        hotspotOverlayLogoEl.classList.remove('hidden');
-    } else {
-        hotspotOverlayLogoEl.classList.add('hidden');
-        hotspotOverlayLogoEl.removeAttribute('src');
-    }
-
-    renderHotspotMedia(content);
-        // Scroll back to the top whenever content changes — opening a hotspot,
-    // switching deep dives, or returning to the base content. Without this,
-    // a stale scroll position from a previous, longer hotspot would carry over.
-    if (hotspotOverlayScrollEl) hotspotOverlayScrollEl.scrollTop = 0;
-}
-
-function parseHotspotText(rawText) {
-
-    const fragment = document.createDocumentFragment();
-    let currentList = null;
-
-    function flushList() {
-        if (currentList) {
-            fragment.appendChild(currentList);
-            currentList = null;
+            img.src = def.icon;
+            img.alt = '';
+            img.draggable = false;
+            el.appendChild(img);
+        } else {
+            el.innerHTML = hotspotSvg(def);   // constant/colour strings from steps.js
         }
-    }
 
-    rawText.split('\n').forEach((rawLine) => {
-
-        rawLine.split('\t').forEach((subLine) => {
-
-            const line = subLine.trim();
-
-            if (line.length === 0) {
-                flushList();
-                return;
-            }
-
-            if (line.startsWith('•')) {
-
-                if (!currentList) {
-                    currentList = document.createElement('ul');
-                    currentList.className = 'hotspot-overlay-list';
-                }
-
-                const li = document.createElement('li');
-                li.innerHTML = line.slice(1).trim(); // was textContent — now parses inline HTML
-                currentList.appendChild(li);
-
-            } else {
-
-                flushList();
-                const p = document.createElement('p');
-                p.innerHTML = line;                  // was textContent — now parses inline HTML
-                fragment.appendChild(p);
-
-            }
-
-        });
-
-    });
-
-    flushList();
-    return fragment;
-
-}
-function renderHotspotText(rawText) {
-    hotspotOverlayTextEl.innerHTML = '';
-    hotspotOverlayTextEl.appendChild(parseHotspotText(rawText || ''));
-}
-
-function buildDeepDiveButtons(baseContent) {
-    deepDiveButtonsEl.innerHTML = '';
-
-    const deepDives = baseContent.deepDives || [];
-
-    if (deepDives.length === 0) {
-        deepDiveButtonsEl.classList.remove('visible');
-        return;
-    }
-
-    deepDiveButtonsEl.classList.add('visible');
-
-    const overviewBtn = document.createElement('button');
-    overviewBtn.className = 'hotspot-deep-dive';
-    overviewBtn.textContent = 'Return';
-    overviewBtn.addEventListener('click', () => renderHotspotContent(baseContent));
-    deepDiveButtonsEl.appendChild(overviewBtn);
-
-    deepDives.forEach((dive, i) => {
-        const btn = document.createElement('button');
-        btn.className = 'hotspot-deep-dive';
-        btn.textContent = dive.title || `Deep Dive ${i + 1}`;
-
-        btn.addEventListener('click', () => {
-
-            // ---- Linked-hotspot deep dive ----
-            if (dive.linkedHotspotId) {
-                const linkedDef = findHotspotDefinitionById(dive.linkedHotspotId);
-                if (!linkedDef || !linkedDef.content) {
-                    console.warn(`Deep dive "${dive.title}" references unknown hotspot id "${dive.linkedHotspotId}"`);
-                    return;
-                }
-                if (linkedDef.variant && HOTSPOT_VARIANTS.includes(linkedDef.variant)) {
-                    HOTSPOT_VARIANTS.forEach((v) => hotspotOverlayEl.classList.remove(`hotspot-overlay--${v}`));
-                    hotspotOverlayEl.classList.add(`hotspot-overlay--${linkedDef.variant}`);
-                }
-                if (linkedDef.icon) {
-                    hotspotOverlayIconEl.src = linkedDef.icon;
-                    hotspotOverlayIconEl.classList.remove('hidden');
-                }
-
-                renderHotspotContent(linkedDef.content);
-                // Different hotspot → it has its own deep-dive list, so rebuild.
-                buildDeepDiveButtons(linkedDef.content);
-                return;
-            }
-
-            // ---- Normal deep dive ----
-            // Just swap the content. KEEP the existing button row so the user
-            // can still hit "Return" or jump to a sibling deep dive.
-            renderHotspotContent(dive);
-        });
-
-        deepDiveButtonsEl.appendChild(btn);
+        el.addEventListener('click', () => onHotspotClick(id, def));
+        hotspotLayerEl.appendChild(el);
+        hotspotItems.set(id, {def, el, local: new THREE.Vector3(...def.position)});
     });
 }
 
-function openHotspotOverlay(content, variant, iconSrc) {
-    HOTSPOT_VARIANTS.forEach((v) => hotspotOverlayEl.classList.remove(`hotspot-overlay--${v}`));
-    if (variant && HOTSPOT_VARIANTS.includes(variant)) {
-        hotspotOverlayEl.classList.add(`hotspot-overlay--${variant}`);
+function setActiveHotspots(ids) {
+    activeHotspots = new Set(ids);
+    hotspotItems.forEach(({el}, id) => el.classList.toggle('visible', activeHotspots.has(id)));
+    occludersDirty = true;               // test the new set right away
+}
+
+const _p = new THREE.Vector3();
+const _hw = new THREE.Vector3();          // hotspot world position
+
+// ---- Hotspot occlusion -------------------------------------------------------
+const HOTSPOT_OCCLUSION = true;
+const OCCLUSION_EPS = 3 * MODEL_SCALE;    // ignore hits this close to the marker (model units × scale)
+const OCCLUSION_INTERVAL_MS = 100;        // test rate; position is still updated every frame
+const OCCLUDER_SKIP_PARTS = new Set(['dach', 'wand', 'boden', 'konstr', 'sicher']);
+
+const occRaycaster = new THREE.Raycaster();
+const _occOrigin = new THREE.Vector3();
+const _occDir = new THREE.Vector3();
+let occluders = [];
+let occludersDirty = true;                // set on step / layer changes
+let lastOcclusionTime = 0;
+
+function isVisibleInHierarchy(node) {
+    for (let n = node; n; n = n.parent) if (!n.visible) return false;
+    return true;
+}
+
+function inSkippedPart(node) {
+    for (let n = node; n; n = n.parent) {
+        const groups = nodeGroups.get(n);
+        if (groups) for (const g of groups) if (OCCLUDER_SKIP_PARTS.has(g)) return true;
+    }
+    return false;
+}
+
+let groundPlane = null;
+
+function addGroundPlane() {
+    modelRoot.updateMatrixWorld(true);
+
+    // The disc = the widest, flattest mesh in the model.
+    const box = new THREE.Box3();
+    const size = new THREE.Vector3();
+    let disc = null, discBox = null, bestArea = 0;
+
+    modelRoot.traverse((n) => {
+        if (!n.isMesh || n === clickMarker || n.userData.isSafetyNet) return;
+        box.setFromObject(n);
+        box.getSize(size);
+        const flat = size.y < Math.max(size.x, size.z) * 0.1;
+        const area = size.x * size.z;
+        if (flat && area > bestArea) { disc = n; bestArea = area; discBox = box.clone(); }
+    });
+
+    if (!disc) { console.warn('[ground] no flat base mesh found'); return; }
+    console.log('[ground] using', disc.name || disc.uuid);
+
+    // Disc centre / radius / top height in modelRoot's local space
+    const cWorld = discBox.getCenter(new THREE.Vector3());
+    cWorld.y = discBox.max.y;
+    const c = modelRoot.worldToLocal(cWorld.clone());
+    discBox.getSize(size);
+    const radius = Math.max(size.x, size.z) / 2 / MODEL_SCALE;
+
+    const src = Array.isArray(disc.material) ? disc.material[0] : disc.material;
+    const mat = src.clone();
+    mat.map = null;
+    mat.side = THREE.DoubleSide;
+    mat.polygonOffset = true;             // sits behind the disc → no z-fighting in the overlap
+    mat.polygonOffsetFactor = 2;
+    mat.polygonOffsetUnits = 2;
+
+    // Ring: hole = disc outline, outer edge = far away
+    const inner = radius * 0.998;         // tiny overlap so no gap is visible at the seam
+    const geo = new THREE.RingGeometry(inner, 4000 / MODEL_SCALE, 256, 1);
+
+    groundPlane = new THREE.Mesh(geo, mat);
+    groundPlane.rotation.x = -Math.PI / 2;
+    groundPlane.position.copy(c);         // local to modelRoot, follows the table rotation
+    groundPlane.receiveShadow = true;
+    groundPlane.name = 'ground-plane';
+    modelRoot.add(groundPlane);
+}
+
+
+// Solid, visible meshes that can hide a marker.
+function rebuildOccluders() {
+    occluders = [];
+    modelRoot.traverse((n) => {
+        if (!n.isMesh || n === clickMarker) return;
+        if (!isVisibleInHierarchy(n)) return;
+        if (n.userData.isSafetyNet) return;
+        if (inSkippedPart(n)) return;
+
+        occluders.push(n);
+    });
+    occludersDirty = false;
+}
+
+function isOccluded(worldPos) {
+    _occDir.copy(worldPos).sub(_occOrigin);
+    const dist = _occDir.length();
+    if (dist <= OCCLUSION_EPS) return false;
+    _occDir.divideScalar(dist);
+
+    occRaycaster.set(_occOrigin, _occDir);
+    occRaycaster.near = 0;
+    occRaycaster.far = dist - OCCLUSION_EPS;
+    return occRaycaster.intersectObjects(occluders, false).length > 0;
+}
+
+function updateHotspots() {
+    if (activeHotspots.size === 0) return;
+    const w = stageEl.clientWidth;
+    const h = stageEl.clientHeight;
+
+    // Occlusion is tested at a lower rate (or right away after a step change).
+    const now = performance.now();
+    const testOcclusion = HOTSPOT_OCCLUSION &&
+        (occludersDirty || now - lastOcclusionTime >= OCCLUSION_INTERVAL_MS);
+    if (testOcclusion) {
+        if (occludersDirty) rebuildOccluders();
+        camera.getWorldPosition(_occOrigin);
+        lastOcclusionTime = now;
     }
 
-    if (iconSrc) {
-        hotspotOverlayIconEl.src = iconSrc;
-        hotspotOverlayIconEl.classList.remove('hidden');
+    activeHotspots.forEach((id) => {
+        const item = hotspotItems.get(id);
+        if (!item) return;
+
+        _hw.copy(item.local).applyMatrix4(modelRoot.matrixWorld);
+        _p.copy(_hw).project(camera);
+
+        if (_p.z > 1) {                       // behind the camera
+            item.el.style.display = 'none';
+            return;
+        }
+        item.el.style.display = '';
+        item.el.style.left = `${(_p.x * 0.5 + 0.5) * w}px`;
+        item.el.style.top = `${(-_p.y * 0.5 + 0.5) * h}px`;
+
+        if (testOcclusion) {
+            item.occluded = isOccluded(_hw);
+            item.el.classList.toggle('occluded', item.occluded);
+        }
+    });
+}
+
+// Overlay -------------------------------------------------------------------
+
+function hotspotSvg(def) {
+    if (def.kind === 'danger') return dangerSvg(def.color ?? '#e53935');
+    if (def.kind === 'info') return INFO_SVG;
+    return SMILEY_SVG;
+}
+
+// danger  → goto another step (or nothing); info → left info box; legacy → popup
+function onHotspotClick(id, def) {
+    if (def.kind === 'info') { openInfoBox(def); return; }
+    if (def.goto) { flow.hotspotAction(id, CONFIG.hotspots); return; }
+    if (def.kind === 'danger') return;
+    openHotspotOverlay(def);
+}
+
+// Info box (left) -------------------------------------------------------------
+// 3 × { title, image }. While it is open the 3D view is shifted right by half of
+// the box width (see applyViewShift) so the building is not covered.
+function initInfoBox() {
+    if (getComputedStyle(stageEl).position === 'static') stageEl.style.position = 'relative';
+    infoBoxEl = document.createElement('aside');
+    infoBoxEl.id = 'info-box';
+    infoBoxEl.style.width = `${CONFIG.infoBox?.width ?? 360}px`;
+    stageEl.appendChild(infoBoxEl);
+}
+
+function openInfoBox(def) {
+    infoBoxEl.replaceChildren();
+
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'info-box-close';
+    close.textContent = '×';
+    close.setAttribute('aria-label', 'Schließen');
+    close.addEventListener('click', closeInfoBox);
+    infoBoxEl.appendChild(close);
+
+    (def.sections ?? []).slice(0, 3).forEach((sec) => {
+        const wrap = document.createElement('section');
+        const h = document.createElement('h3');
+        h.textContent = sec.title ?? '';
+        const img = document.createElement('img');
+        img.src = sec.image ?? '';
+        img.alt = sec.title ?? '';
+        img.decoding = 'async';
+        img.draggable = false;
+        wrap.append(h, img);
+        infoBoxEl.appendChild(wrap);
+    });
+
+    infoBoxEl.scrollTop = 0;
+    infoBoxEl.classList.add('open');
+    infoBoxOpen = true;
+}
+
+function closeInfoBox() {
+    if (!infoBoxEl) return;
+    infoBoxEl.classList.remove('open');
+    infoBoxOpen = false;
+}
+
+function initWebsiteOverlay() {
+
+    websiteOverlayEl = document.createElement('div');
+    websiteOverlayEl.id = 'website-overlay';
+
+    websiteOverlayEl.innerHTML = `
+        <div class="website-overlay-content">
+            <button
+                id="website-overlay-close"
+                class="website-overlay-close"
+                type="button"
+                aria-label="Schließen">
+                ×
+            </button>
+
+            <iframe
+                id="website-frame"
+                src="https://example.com"
+                loading="lazy">
+            </iframe>
+        </div>
+    `;
+
+    document.body.appendChild(websiteOverlayEl);
+
+    websiteFrameEl = document.getElementById('website-frame');
+
+    document
+        .getElementById('website-overlay-close')
+        .addEventListener('click', closeWebsiteOverlay);
+
+    websiteOverlayEl.addEventListener('click', (e) => {
+        if (e.target === websiteOverlayEl) {
+            closeWebsiteOverlay();
+        }
+    });
+}
+
+function openWebsiteOverlay(url = 'https://www.bgbau.de/themen/sicherheit-und-gesundheit/arbeitsschutz-organisieren/bim-safety-check') {
+
+    closeInfoBox();
+
+    if (websiteFrameEl.src !== url) {
+        websiteFrameEl.src = url;
+    }
+
+    websiteOverlayEl.style.display = 'flex';
+}
+
+function closeWebsiteOverlay() {
+    if (!websiteOverlayEl) return;
+    websiteOverlayEl.style.display = 'none';
+}
+
+
+// Moves the rendered scene to the right by half the box width, smoothly.
+function applyViewShift(dt) {
+    const w = stageEl.clientWidth, h = stageEl.clientHeight;
+    const target = infoBoxOpen && infoBoxEl
+        ? Math.min(infoBoxEl.offsetWidth, w * 0.6) / 2
+        : 0;
+
+    viewShift += (target - viewShift) * (1 - Math.exp(-8 * dt));
+    if (Math.abs(target - viewShift) < 0.3) viewShift = target;
+
+    if (viewShift === lastShift && w === lastViewW && h === lastViewH) return;
+    lastShift = viewShift; lastViewW = w; lastViewH = h;
+
+    if (viewShift === 0) camera.clearViewOffset();
+    else camera.setViewOffset(w, h, -viewShift, 0, w, h);
+}
+
+// Screensaver (step 0) --------------------------------------------------------
+function initScreensaver() {
+    screensaverEl = document.createElement('div');
+    screensaverEl.id = 'screensaver';
+    const src = CONFIG.screensaver?.image;
+    if (src) {
+        const img = new Image();
+        img.src = src;
+        img.alt = '';
+        img.draggable = false;
+        screensaverEl.appendChild(img);
+    }
+    screensaverEl.addEventListener('click', () => flow?.trigger('click'));
+    document.body.appendChild(screensaverEl);
+}
+
+function updateScreensaver(step) {
+    screensaverEl?.classList.toggle('visible', step.overlay === 'screensaver');
+    lastEncoderDeg = null;               // new baseline for the next "model moved" check
+}
+
+// "Model was moved": the encoder angle changed by more than the threshold.
+function checkRotateTrigger(deg) {
+    if (!flow?.current?.on?.rotate) { lastEncoderDeg = null; return; }
+    if (lastEncoderDeg === null) { lastEncoderDeg = deg; return; }
+    let d = Math.abs(deg - lastEncoderDeg) % 360;
+    if (d > 180) d = 360 - d;
+    if (d >= (CONFIG.screensaver?.rotateThresholdDeg ?? 2)) {
+        lastEncoderDeg = null;
+        flow.trigger('rotate');
+    }
+}
+
+function injectStyles() {
+    const st = document.createElement('style');
+    st.id = 'steps-extra-style';
+    st.textContent = `
+        #screensaver { position: fixed; inset: 0; z-index: 9500; background: #000; cursor: pointer;
+            opacity: 0; pointer-events: none; transition: opacity .5s ease; }
+        #screensaver.visible { opacity: 1; pointer-events: auto; }
+        #screensaver img { width: 100%; height: 100%; object-fit: cover; display: block; user-select: none; }
+
+        #info-box { position: absolute; left: 0; top: 0; bottom: 0; z-index: 30; box-sizing: border-box;
+            padding: 16px 16px 20px; overflow-y: auto; color: #fff; background: rgba(28, 32, 38, .95);
+            box-shadow: 4px 0 18px rgba(0, 0, 0, .35);
+            transform: translateX(-104%); transition: transform .35s ease; }
+        #info-box.open { transform: none; }
+        #info-box section { margin: 0 0 18px; }
+        #info-box h3 { margin: 0 0 8px; font-size: 1rem; font-weight: 600; letter-spacing: .03em; color: #00d8f0; }
+        #info-box img { display: block; width: 100%; border-radius: 4px; background: #222; }
+        .info-box-close { position: sticky; top: 0; float: right; z-index: 1; width: 32px; height: 32px;
+            border: 0; border-radius: 50%; background: rgba(255, 255, 255, .15); color: #fff;
+            font-size: 22px; line-height: 1; cursor: pointer; }
+
+        #step-actions.has-sub { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
+        .step-btn-sub { font-size: .8em; padding-block: .45em; margin-left: 1.5em; opacity: .85; }
+        .step-btn.active { opacity: 1; outline: 3px solid #fff; outline-offset: 2px; }
+
+        .hotspot-btn.occluded { opacity: 0 !important; pointer-events: none !important; }
+    `;
+    document.head.appendChild(st);
+}
+
+function openHotspotOverlay(def) {
+    $('hotspot-overlay-title').textContent = def.title ?? '';
+
+    const textEl = $('hotspot-overlay-text');
+    textEl.replaceChildren();
+    (def.text ?? '').split('\n').filter((l) => l.trim()).forEach((line) => {
+        const p = document.createElement('p');
+        p.textContent = line.trim();
+        textEl.appendChild(p);
+    });
+
+    const mediaEl = $('hotspot-overlay-media');
+    mediaEl.replaceChildren();
+    if (def.video) {
+        const v = document.createElement('video');
+        v.src = def.video;
+        v.controls = true;
+        v.playsInline = true;
+        mediaEl.appendChild(v);
+        v.play().catch(() => {});
     } else {
-        hotspotOverlayIconEl.classList.add('hidden');
+        (def.images ?? []).forEach((src) => {
+            const img = document.createElement('img');
+            img.src = src;
+            img.decoding = 'async';
+            mediaEl.appendChild(img);
+        });
     }
 
-    renderHotspotContent(content);
-    buildDeepDiveButtons(content);
-
-    hotspotOverlayEl.style.display = 'flex';
-
-    // Stop the WebGL render loop while the overlay is up — the 3D scene is
-    // fully covered, so drawing it every frame just steals main-thread time
-    // from the scroll handler. Restarted in closeHotspotOverlay().
-    if (renderLoopRunning) {
-        renderer.setAnimationLoop(null);
-        renderLoopRunning = false;
-    }
+    overlayEl.style.display = 'flex';
 }
 
 function closeHotspotOverlay() {
-
-    hotspotOverlayEl.style.display = 'none';
-
-    clearSlideshowAutoplay();
-
-    const video = hotspotOverlayImagesEl.querySelector('video');
-    if (video) video.pause();
-
-    restoreModelTextures();
-
-    // Restart the loop only if we're the ones who stopped it. Flush the
-    // accumulated pause time first so the first frame back doesn't see a
-    // huge delta and snap the model rotation.
-    if (!renderLoopRunning) {
-        clock.getDelta();
-        _frameAccumulator = 0;
-        renderer.setAnimationLoop(animate);
-        renderLoopRunning = true;
-    }
+    overlayEl.style.display = 'none';
+    overlayEl.querySelector('video')?.pause();
 }
 
+// ----------------------------------------------------------------------------
+// UI wiring
+// ----------------------------------------------------------------------------
+function initUI() {
+    renderer.domElement.addEventListener('click', onCanvasClick);          // click-to-measure
+    renderer.domElement.addEventListener('contextmenu', onCanvasRightClick); // right-click → copy position
+    renderer.domElement.addEventListener('pointerdown', (e) => {           // remember press point
+        downX = e.clientX; downY = e.clientY;
+    });
+    $('logo-placeholder').addEventListener('click', () => flow.reset(CONFIG.logoStep));   // back to step 0 (or logoStep)
+    prevBtn.addEventListener('click', () => flow.back());
+    nextBtn.addEventListener('click', () => flow.next());
+    freeBtn.addEventListener('click', () => setFreeMode(!freeMode));
 
-
-function registerHotspotsForModel(modelIndex, object3D) {
-
-    const definitions = hotspotDefinitions[modelIndex];
-    if (!definitions) return;
-
-    definitions.forEach((def) => {
-
-        // A hotspot with `linkedModelIndex` switches to that model instead of
-        // opening the info overlay — same selectModel() the drawer buttons
-        // use, just triggered from a click in the 3D scene. `content` is
-        // optional for these since there's no overlay to show.
-        const onClick = (def.linkedModelIndex !== undefined)
-            ? () => selectModel(def.linkedModelIndex)
-            : () => openHotspotOverlay(def.content, def.variant, def.icon);
-
-        registerHotspot({
-            id: def.id,
-            object: object3D,
-            localPosition: def.localPosition,
-            minAngle: def.minAngle,
-            maxAngle: def.maxAngle,
-            label: def.content ? def.content.title : (def.label || ''),
-            variant: def.variant,
-            iconSrc: def.icon,
-            onClick
-        });
-
+    websiteBtnEl = document.createElement('button');
+    websiteBtnEl.type = 'button';
+    websiteBtnEl.id = 'btn-web';
+    websiteBtnEl.className = freeBtn.className;
+    websiteBtnEl.textContent = 'Website';
+    freeBtn.parentNode.insertBefore(websiteBtnEl, freeBtn.nextSibling);
+    websiteBtnEl.addEventListener('click', () => {
+        openWebsiteOverlay('https://example.com');
     });
 
-}
+    $('hotspot-overlay-close').addEventListener('click', closeHotspotOverlay);
+    overlayEl.addEventListener('click', (e) => { if (e.target === overlayEl) closeHotspotOverlay(); });
 
-
-function getActiveModelEntry() {
-
-    if (activeModelIndex !== null && toggleableModels[activeModelIndex]) {
-
-        const entry = toggleableModels[activeModelIndex];
-        if (entry.object && entry.object.visible) return entry;
-
+    // Brand text at the right end of the bar
+    const brandEl = $('brand');
+    if (CONFIG.brandText) {
+        brandEl.innerHTML = SHIELD_SVG;
+        const span = document.createElement('span');
+        span.textContent = CONFIG.brandText;
+        brandEl.appendChild(span);
     }
 
-    return toggleableModels.find((entry) => entry && entry.object && entry.object.visible) || null;
+    injectStyles();
+    initScreensaver();
+    initInfoBox();
+    initWebsiteOverlay();
 
-}
+    window.addEventListener('keydown', (e) => {
+        if (!flow) return;
 
-function initDrawer() {
-
-    drawerToggleEl = document.getElementById('drawer-toggle');
-    toggleBarEl = document.getElementById('toggle-bar');
-    statusTextEl = document.getElementById('status-text');
-
-    drawerToggleEl.addEventListener('click', (event) => {
-        event.stopPropagation(); // don't let this click bubble to the document listener and immediately re-close
-        toggleDrawer();
-    });
-
-    // Click anywhere else while open closes the drawer
-    document.addEventListener('click', (event) => {
-
-        if (!drawerOpen) return;
-
-        const clickedInsideDrawer = toggleBarEl.contains(event.target);
-        const clickedToggleHandle = drawerToggleEl.contains(event.target);
-
-        if (!clickedInsideDrawer && !clickedToggleHandle) {
-            closeDrawer();
+        // Debug fly-keys: U/J forward/back, H/K left/right, I/Z up/down.
+        if (debugOpen && MOVE_KEYS.has(e.code) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            moveKeys.add(e.code);
+            e.preventDefault();
+            return;
         }
 
-    });
-
-}
-
-function toggleDrawer() {
-    drawerOpen ? closeDrawer() : openDrawer();
-}
-
-function openDrawer() {
-    drawerOpen = true;
-    toggleBarEl.classList.add('open');
-    drawerToggleEl.classList.add('hidden');
-    if (greenToggleBtn) greenToggleBtn.classList.add('hidden');   // hide circular button
-}
-
-function closeDrawer() {
-    drawerOpen = false;
-    toggleBarEl.classList.remove('open');
-    drawerToggleEl.classList.remove('hidden');
-    if (greenToggleBtn) greenToggleBtn.classList.remove('hidden');   // show circular button
-}
-
-// Put a custom string in the top-right status text — call this from anywhere
-// (model-toggle click, a hotspot's onClick, etc.)
-function setStatusText(text) {
-    statusTextEl.textContent = text;
-}
-
-
-function wireDirectionalLightControls(light, idSuffix) {
-
-    const intensitySlider = document.getElementById(`dir-intensity${idSuffix}`);
-    const xSlider = document.getElementById(`dir-x${idSuffix}`);
-    const ySlider = document.getElementById(`dir-y${idSuffix}`);
-    const zSlider = document.getElementById(`dir-z${idSuffix}`);
-    const colorPicker = document.getElementById(`dir-color${idSuffix}`);
-    const azimuthSlider = document.getElementById(`dir-azimuth${idSuffix}`);
-    const elevationSlider = document.getElementById(`dir-elevation${idSuffix}`);
-
-    const intensityVal = document.getElementById(`dir-intensity-val${idSuffix}`);
-    const xVal = document.getElementById(`dir-x-val${idSuffix}`);
-    const yVal = document.getElementById(`dir-y-val${idSuffix}`);
-    const zVal = document.getElementById(`dir-z-val${idSuffix}`);
-    const azimuthVal = document.getElementById(`dir-azimuth-val${idSuffix}`);
-    const elevationVal = document.getElementById(`dir-elevation-val${idSuffix}`);
-
-    // Reflects the light's current position into both the X/Y/Z sliders and the
-    // azimuth/elevation sliders — called after either representation changes it,
-    // so the two always agree.
-    function syncSlidersFromPosition() {
-
-        xSlider.value = light.position.x;
-        xVal.textContent = light.position.x.toFixed(1);
-        ySlider.value = light.position.y;
-        yVal.textContent = light.position.y.toFixed(1);
-        zSlider.value = light.position.z;
-        zVal.textContent = light.position.z.toFixed(1);
-
-        const {azimuthDeg, elevationDeg} = positionToSpherical(light.position);
-        azimuthSlider.value = azimuthDeg;
-        azimuthVal.textContent = azimuthDeg.toFixed(0);
-        elevationSlider.value = elevationDeg;
-        elevationVal.textContent = elevationDeg.toFixed(0);
-
-    }
-
-    intensitySlider.value = light.intensity;
-    intensityVal.textContent = light.intensity.toFixed(1);
-    colorPicker.value = '#' + light.color.getHexString();
-    syncSlidersFromPosition();
-
-    intensitySlider.addEventListener('input', () => {
-        const val = parseFloat(intensitySlider.value);
-        light.intensity = val;
-        intensityVal.textContent = val.toFixed(1);
-    });
-
-    colorPicker.addEventListener('input', () => {
-        light.color.copy(new THREE.Color(colorPicker.value));
-    });
-
-    // Dragging X/Y/Z moves the light directly and keeps azimuth/elevation in sync.
-    xSlider.addEventListener('input', () => {
-        light.position.x = parseFloat(xSlider.value);
-        syncSlidersFromPosition();
-    });
-    ySlider.addEventListener('input', () => {
-        light.position.y = parseFloat(ySlider.value);
-        syncSlidersFromPosition();
-    });
-    zSlider.addEventListener('input', () => {
-        light.position.z = parseFloat(zSlider.value);
-        syncSlidersFromPosition();
-    });
-
-    // Dragging azimuth/elevation orbits the light around the origin at its current
-    // distance and keeps X/Y/Z in sync.
-    function applyRotation() {
-        const {radius} = positionToSpherical(light.position);
-        light.position.copy(sphericalToPosition(
-            radius || 1,
-            parseFloat(azimuthSlider.value),
-            parseFloat(elevationSlider.value)
-        ));
-        syncSlidersFromPosition();
-    }
-
-    azimuthSlider.addEventListener('input', applyRotation);
-    elevationSlider.addEventListener('input', applyRotation);
-
-}
-
-function initLightControls() {
-
-    const ambintensitySlider = document.getElementById('ambient-intensity');
-    const ambcolorPicker = document.getElementById('ambient-color');
-    const ambintensityVal = document.getElementById('ambient-intensity-val');
-
-    ambintensitySlider.value = ambientLight.intensity;
-    ambintensityVal.textContent = ambientLight.intensity.toFixed(2);
-    ambcolorPicker.value = '#' + ambientLight.color.getHexString();
-
-    ambintensitySlider.addEventListener('input', () => {
-        const val = parseFloat(ambintensitySlider.value);
-        ambientLight.intensity = val;
-        ambintensityVal.textContent = val.toFixed(2);
-    });
-
-    ambcolorPicker.addEventListener('input', () => {
-        const color = new THREE.Color(ambcolorPicker.value);
-        ambientLight.color.copy(color);
-    });
-
-    wireDirectionalLightControls(directionalLight, '');
-    wireDirectionalLightControls(directionalLight2, '-2');
-
-        wireDirectionalLightControls(directionalLight, '');
-    wireDirectionalLightControls(directionalLight2, '-2');
-
-    // ---- Camera light (spot light parented to the camera) ----
-    const camLightSlider = document.getElementById('camera-light-intensity');
-    const camLightVal = document.getElementById('camera-light-intensity-val');
-
-    camLightSlider.value = cameraLight.intensity;
-    camLightVal.textContent = cameraLight.intensity.toFixed(1);
-
-    camLightSlider.addEventListener('input', () => {
-        const val = parseFloat(camLightSlider.value);
-        cameraLight.intensity = val;
-        camLightVal.textContent = val.toFixed(1);
-    });
-
-
-
-}
-
-
-function initConnectionWarning() {
-
-    connectionWarningEl = document.getElementById('connection-warning');
-    connectionWarningTextEl = document.getElementById('connection-warning-text');
-    connectionWarningDismissEl = document.getElementById('connection-warning-dismiss');
-
-    connectionWarningDismissEl.addEventListener('click', () => {
-        connectionWarningDismissedFor = connectionWarningTextEl.textContent;
-        connectionWarningEl.classList.remove('visible');
-    });
-
-    pollConnectionState();
-    setInterval(pollConnectionState, CONNECTION_POLL_INTERVAL);
-
-}
-
-async function pollConnectionState() {
-
-    try {
-
-        const res = await fetch('/api/state');
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-        const state = await res.json();
-        updateConnectionWarning(state.camera_active, state.serial_connected);
-
-    } catch (e) {
-        // Backend unreachable — treat both as offline so the user still gets a signal.
-        updateConnectionWarning(false, false);
-    }
-
-}
-function updateConnectionWarning(cameraActive, serialConnected) {
-
-    const problems = [];
-    if (!cameraActive) problems.push('Kamera');
-    if (!serialConnected) problems.push('Encoder');
-
-    if (problems.length === 0) {
-        connectionWarningEl.classList.remove('visible');
-        connectionWarningDismissedFor = null;
-        return;
-    }
-
-    let message = '';
-    if (problems.length === 2) {
-        // Both missing – combine with a generic cable check
-        message = 'Kamera & Encoder nicht verbunden,Warten und Kabel prüfen';
-    } else if (problems.includes('Kamera')) {
-        message = 'Kamera nicht verbunden, Warten oder Kabel prüfen';
-    } else if (problems.includes('Encoder')) {
-        message = 'Encoder nicht verbunden, Kabel prüfen';
-    }
-
-    connectionWarningTextEl.textContent = message;
-
-    // Only stay hidden if the user dismissed exactly this message
-    if (message === connectionWarningDismissedFor) return;
-
-    connectionWarningEl.classList.add('visible');
-}
-
-let trackingSettingsTimer = null;
-
-// Debounced push to the backend — sliders fire an 'input' event on every pixel of
-// drag, and without this each drag would spam /api/settings with a request per
-// frame. Coalesces rapid changes into one request after the user pauses.
-function pushTrackingSetting(key, value) {
-
-    clearTimeout(trackingSettingsTimer);
-    trackingSettingsTimer = setTimeout(() => {
-        fetch('/api/settings', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({[key]: value})
-        }).catch(() => {
-            // Best-effort — the slider still shows the value locally either way;
-            // the backend keeps its previous setting until connectivity is
-            // restored and the slider is nudged again.
-        });
-    }, 150);
-
-}
-
-async function initTrackingControls() {
-
-    const alphaSlider = document.getElementById('marker-correction-alpha');
-    const alphaVal = document.getElementById('marker-correction-alpha-val');
-    const snapSlider = document.getElementById('marker-snap-threshold');
-    const snapVal = document.getElementById('marker-snap-threshold-val');
-    const lerpSlider = document.getElementById('rotation-lerp-speed');
-    const lerpVal = document.getElementById('rotation-lerp-speed-val');
-    const multiplierSlider = document.getElementById('rotation-multiplier');
-    const multiplierVal = document.getElementById('rotation-multiplier-val');
-    const lookaheadSlider = document.getElementById('anticipation-lookahead');
-    const lookaheadVal = document.getElementById('anticipation-lookahead-val');
-
-    // rotationLerpSpeed is purely client-side — no backend round trip needed.
-    lerpSlider.value = rotationLerpSpeed;
-    lerpVal.textContent = rotationLerpSpeed.toFixed(1);
-
-    lerpSlider.addEventListener('input', () => {
-        rotationLerpSpeed = parseFloat(lerpSlider.value);
-        lerpVal.textContent = rotationLerpSpeed.toFixed(1);
-    });
-
-    // Declared here, at function scope, so it's guaranteed to exist below
-    // regardless of whether the fetch succeeds — no dangling reference from a
-    // try-block-local variable.
-    let state = null;
-
-    try {
-        const res = await fetch('/api/state');
-        if (res.ok) state = await res.json();
-    } catch (e) {
-        // Backend unreachable at startup — state stays null, defaults below apply.
-    }
-
-    const initialAlpha = (state && typeof state.marker_correction_alpha === 'number') ? state.marker_correction_alpha : 0.25;
-    const initialSnapThreshold = (state && typeof state.marker_snap_threshold_deg === 'number') ? state.marker_snap_threshold_deg : 15.0;
-    const initialMultiplier = (state && typeof state.rotation_multiplier === 'number') ? state.rotation_multiplier : 1.0;
-    const initialLookahead = (state && typeof state.anticipation_lookahead_markers === 'number') ? state.anticipation_lookahead_markers : 3;
-
-    alphaSlider.value = initialAlpha;
-    alphaVal.textContent = initialAlpha.toFixed(2);
-    snapSlider.value = initialSnapThreshold;
-    snapVal.textContent = initialSnapThreshold.toFixed(0);
-    multiplierSlider.value = initialMultiplier;
-    multiplierVal.textContent = initialMultiplier.toFixed(1);
-    lookaheadSlider.value = initialLookahead;
-    lookaheadVal.textContent = initialLookahead.toFixed(0);
-
-    alphaSlider.addEventListener('input', () => {
-        const val = parseFloat(alphaSlider.value);
-        alphaVal.textContent = val.toFixed(2);
-        pushTrackingSetting('marker_correction_alpha', val);
-    });
-
-    snapSlider.addEventListener('input', () => {
-        const val = parseFloat(snapSlider.value);
-        snapVal.textContent = val.toFixed(0);
-        pushTrackingSetting('marker_snap_threshold_deg', val);
-    });
-
-    multiplierSlider.addEventListener('input', () => {
-        const val = parseFloat(multiplierSlider.value);
-        multiplierVal.textContent = val.toFixed(1);
-        pushTrackingSetting('rotation_multiplier', val);
-    });
-
-    lookaheadSlider.addEventListener('input', () => {
-        const val = parseFloat(lookaheadSlider.value);
-        lookaheadVal.textContent = val.toFixed(0);
-        pushTrackingSetting('anticipation_lookahead_markers', val);
-    });
-
-}
-
-function initMouseRotationToggle() {
-
-    mouseRotationToggleBtn = document.createElement('button');
-    mouseRotationToggleBtn.id = 'mouse-rotation-toggle';
-    mouseRotationToggleBtn.className = 'inactive';
-    mouseRotationToggleBtn.title = 'Kamera-Mausrotation';
-
-    mouseRotationToggleIconEl = document.createElement('img');
-    mouseRotationToggleIconEl.alt = '';
-    mouseRotationToggleIconEl.draggable = false;
-    mouseRotationToggleIconEl.style.width = '22px';
-    mouseRotationToggleIconEl.style.height = '22px';
-    mouseRotationToggleIconEl.style.pointerEvents = 'none';
-    mouseRotationToggleBtn.appendChild(mouseRotationToggleIconEl);
-
-    mouseRotationToggleBtn.addEventListener('click', toggleMouseRotationMode);
-
-    document.body.appendChild(mouseRotationToggleBtn);
-
-    updateMouseRotationToggleVisual();
-
-}
-
-function updateMouseRotationToggleVisual() {
-
-    if (!mouseRotationToggleBtn) return;
-
-    mouseRotationToggleBtn.classList.toggle('inactive', !mouseRotationEnabled);
-    mouseRotationToggleIconEl.src = mouseRotationEnabled
-        ? mouseRotationIconUnlockedSrc
-        : mouseRotationIconLockedSrc;
-
-}
-
-
-function toggleMouseRotationMode() {
-
-    mouseRotationEnabled = !mouseRotationEnabled;
-
-    if (mouseRotationEnabled) {
-
-        // Save the camera's current position/rotation/target so it can be
-        // restored exactly once mouse rotation mode is turned back off.
-        mouseRotationSavedCameraState = {
-            position: camera.position.clone(),
-            rotation: camera.rotation.clone(),
-            target: controls.target.clone()
-        };
-
-        controls.enableRotate = true;
-        controls.enableZoom = mouseRotationAllowZoom;
-
-    } else {
-
-        controls.enableRotate = false;
-        controls.enableZoom = cameraZoomEnabled;
-
-        if (mouseRotationSavedCameraState) {
-
-            const savedDamping = controls.enableDamping;
-            controls.enableDamping = false;
-
-            // FIRST update — with damping off, this applies the entire
-            // remaining sphericalDelta / panOffset in one shot and zeroes
-            // them. It also jolts the camera to wherever the momentum was
-            // heading, but we overwrite that on the next line, so it's just
-            // the mechanism for clearing the pending delta.
-            controls.update();
-
-            // Now that the delta is zeroed, place the camera exactly where it
-            // was saved. This is the state the second update() will leave
-            // untouched, because there's no residual inertia left to apply.
-            camera.position.copy(mouseRotationSavedCameraState.position);
-            camera.rotation.copy(mouseRotationSavedCameraState.rotation);
-            controls.target.copy(mouseRotationSavedCameraState.target);
-
-            // SECOND update — rebuilds the internal spherical from the new
-            // position/target. With no delta to apply, it's a no-op for the
-            // camera, which is exactly what we want.
-            controls.update();
-
-            controls.enableDamping = savedDamping;
-
+        switch (e.code) {
+            case 'ArrowLeft':  flow.back(); break;
+            case 'ArrowRight': flow.next(); break;
+            case 'Escape':
+                closeHotspotOverlay();
+                closeInfoBox();
+                closeWebsiteOverlay();
+                break;
+            case 'KeyF':       setFreeMode(!freeMode); break;
+            case 'KeyC':       logCameraPose(); break;
+            case 'KeyL':       logNodeNames(); break;
+            case 'KeyD':       toggleDebugPanel(); break;
         }
+    });
 
-        mouseRotationSavedCameraState = null;
-
-    }
-
-    updateMouseRotationToggleVisual();
+    window.addEventListener('keyup', (e) => { moveKeys.delete(e.code); });
+    window.addEventListener('blur', () => moveKeys.clear());   // don't get stuck moving
 
 }
 
-// ---------------------------------------------------------------------------
-// Persistent on-screen rotate buttons (click to spin 45° per press).
-// Both feed `targetYaw`, so the existing updateModelRotations() lerp smooths
-// the motion automatically — no extra tweening needed here.
-// NOTE: currently NOT called from bootstrap() (see `// initRotationButtons();`).
-// N/M keyboard keys still work independently.
-// ---------------------------------------------------------------------------
-function initRotationButtons() {
+// Authoring helpers ---------------------------------------------------------
+function logCameraPose() {
+    const f = (v) => `[${v.x.toFixed(2)}, ${v.y.toFixed(2)}, ${v.z.toFixed(2)}]`;
+    console.log(`camera: {position: ${f(camera.position)}, target: ${f(controls.target)}},`);
+}
 
-    const wrap = document.createElement('div');
-    wrap.id = 'rotation-buttons';
-    wrap.style.cssText = `
-        position: fixed;
-        left: 50%;
-        bottom: 24px;
-        transform: translateX(-50%);
-        display: flex;
-        gap: 12px;
-        z-index: 50;
-        pointer-events: auto;
+function logNodeNames() {
+    const names = [];
+    modelRoot.traverse((n) => { if (n.name) names.push(n.name); });
+    console.log(`${names.length} named nodes:\n` + names.join('\n'));
+}
+
+// ----------------------------------------------------------------------------
+// Debug panel  (toggle with "D"; values persist via localStorage)
+// ----------------------------------------------------------------------------
+function initDebugState() {
+    // Seed debugCam from whatever the scene was set up with, then capture that
+    // as the reset target. Finally, if we have a saved state, overlay it.
+    readCameraFromView();
+    DEFAULTS = getState();
+    const saved = loadSavedState();
+    if (saved) applyState(saved);
+}
+
+// ---- Persistence ---------------------------------------------------------
+
+function getState() {
+    return {
+        camera: {
+            azimuth: debugCam.azimuth,
+            elevation: debugCam.elevation,
+            distance: debugCam.distance,
+            target: controls.target.toArray(),
+        },
+        move: {
+            speed: debugMove.speed,
+        },
+        key: {
+            intensity: keyLight.intensity,
+            position: keyLight.position.toArray(),
+            color: '#' + keyLight.color.getHexString(),
+        },
+        fill: {
+            intensity: fillLight.intensity,
+            position: fillLight.position.toArray(),
+            color: '#' + fillLight.color.getHexString(),
+        },
+    };
+}
+
+function applyState(state) {
+    if (!state) return;
+
+    if (state.camera) {
+        debugCam.azimuth = state.camera.azimuth ?? debugCam.azimuth;
+        debugCam.elevation = state.camera.elevation ?? debugCam.elevation;
+        debugCam.distance = state.camera.distance ?? debugCam.distance;
+        if (Array.isArray(state.camera.target)) controls.target.fromArray(state.camera.target);
+        applyCameraFromSpherical();
+    }
+    if (state.move && typeof state.move.speed === 'number') {
+        debugMove.speed = state.move.speed;
+    }
+    if (state.key) {
+        if (typeof state.key.intensity === 'number') keyLight.intensity = state.key.intensity;
+        if (Array.isArray(state.key.position)) keyLight.position.fromArray(state.key.position);
+        if (state.key.color) keyLight.color.set(state.key.color);
+    }
+    if (state.fill) {
+        if (typeof state.fill.intensity === 'number') fillLight.intensity = state.fill.intensity;
+        if (Array.isArray(state.fill.position)) fillLight.position.fromArray(state.fill.position);
+        if (state.fill.color) fillLight.color.set(state.fill.color);
+    }
+    refreshDebugRows();
+}
+
+function scheduleSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveState, 400);
+}
+
+function saveState() {
+    try {
+        localStorage.setItem(DEBUG_STORAGE_KEY, JSON.stringify(getState()));
+    } catch (e) {
+        console.warn('[debug] could not save state:', e);
+    }
+}
+
+function loadSavedState() {
+    try {
+        const raw = localStorage.getItem(DEBUG_STORAGE_KEY);
+        return raw ? JSON.parse(raw) : null;
+    } catch (e) {
+        console.warn('[debug] could not load state:', e);
+        return null;
+    }
+}
+
+function clearSavedState() {
+    try { localStorage.removeItem(DEBUG_STORAGE_KEY); } catch (e) { /* ignore */ }
+}
+
+// ---- Panel construction --------------------------------------------------
+
+function buildDebugPanel() {
+    debugPanel = document.createElement('div');
+    debugPanel.id = 'debug-panel';
+    debugPanel.style.cssText = `
+        position: fixed; top: 12px; left: 12px;
+        background: rgba(20, 20, 20, 0.92);
+        color: #eee; padding: 10px 12px;
+        border-radius: 6px;
+        font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+        z-index: 10000; width: 300px;
+        max-height: calc(100vh - 24px); overflow-y: auto;
+        display: none;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+        user-select: none;
     `;
 
-    function makeButton(direction, iconSrc, label) {
+    const title = document.createElement('div');
+    title.textContent = 'Debug  (press D to hide)';
+    title.style.cssText = 'font-weight: bold; margin-bottom: 6px; color: #fff;';
+    debugPanel.appendChild(title);
+
+    // ---- Camera ----
+    debugPanel.appendChild(section('Camera'));
+    // 'Height' moves the camera (and its look-at target) up/down without
+    // changing angle or distance. Azimuth stays fixed at its saved value.
+    debugPanel.appendChild(slider('Height', -500, 500, 0.1,
+        () => camera.position.y,
+        (v) => {
+            const el = THREE.MathUtils.degToRad(debugCam.elevation);
+            controls.target.y = v - debugCam.distance * Math.sin(el);
+            applyCameraFromSpherical();
+        }));
+    debugPanel.appendChild(slider('Angle °', -89, 89, 1,
+        () => debugCam.elevation,
+        (v) => { debugCam.elevation = v; applyCameraFromSpherical(); refreshDebugRows(); }));
+    debugPanel.appendChild(slider('Distance', 0.1, 1000, 0.1,
+        () => debugCam.distance,
+        (v) => { debugCam.distance = v; applyCameraFromSpherical(); refreshDebugRows(); }));
+    debugPanel.appendChild(slider('Move speed', 0.05, 100, 0.05,
+        () => debugMove.speed,
+        (v) => { debugMove.speed = v; }));
+    debugPanel.appendChild(hint('Fly: U fwd · J back · H left · K right · I up · Z down'));
+    debugPanel.appendChild(syncButton());
+    debugPanel.appendChild(buttonRow([
+        {label: 'Set camera from view', onClick: setCameraFromView},
+    ]));
+
+    // ---- Key light ----
+    debugPanel.appendChild(section('Key light'));
+    debugPanel.appendChild(slider('Intensity', 0, 10, 0.05,
+        () => keyLight.intensity, (v) => { keyLight.intensity = v; }));
+    debugPanel.appendChild(slider('X', -20, 20, 0.1,
+        () => keyLight.position.x, (v) => { keyLight.position.x = v; }));
+    debugPanel.appendChild(slider('Y', -20, 20, 0.1,
+        () => keyLight.position.y, (v) => { keyLight.position.y = v; }));
+    debugPanel.appendChild(slider('Z', -20, 20, 0.1,
+        () => keyLight.position.z, (v) => { keyLight.position.z = v; }));
+    debugPanel.appendChild(colorRow('Color',
+        () => '#' + keyLight.color.getHexString(),
+        (hex) => { keyLight.color.set(hex); }));
+
+    // ---- Fill light ----
+    debugPanel.appendChild(section('Fill light'));
+    debugPanel.appendChild(slider('Intensity', 0, 10, 0.05,
+        () => fillLight.intensity, (v) => { fillLight.intensity = v; }));
+    debugPanel.appendChild(slider('X', -20, 20, 0.1,
+        () => fillLight.position.x, (v) => { fillLight.position.x = v; }));
+    debugPanel.appendChild(slider('Y', -20, 20, 0.1,
+        () => fillLight.position.y, (v) => { fillLight.position.y = v; }));
+    debugPanel.appendChild(slider('Z', -20, 20, 0.1,
+        () => fillLight.position.z, (v) => { fillLight.position.z = v; }));
+    debugPanel.appendChild(colorRow('Color',
+        () => '#' + fillLight.color.getHexString(),
+        (hex) => { fillLight.color.set(hex); }));
+
+    // ---- Rhino layers (filled by renderLayerPanel() after the models load) ----
+    layerSectionEl = document.createElement('div');
+    debugPanel.appendChild(layerSectionEl);
+
+    // ---- Actions ----
+    debugPanel.appendChild(buttonRow([
+        {label: 'Log values', onClick: logDebugValues},
+        {label: 'Reset to defaults', onClick: resetDebugState},
+    ]));
+    debugPanel.appendChild(buttonRow([
+        {label: 'Print all bodies to console', onClick: logAllBodies},
+        {label: 'Layer middles', onClick: logLayerPositions},
+    ]));
+
+    document.body.appendChild(debugPanel);
+}
+
+function section(label) {
+    const el = document.createElement('div');
+    el.textContent = label;
+    el.style.cssText = 'margin: 10px 0 4px; color: #8cf; border-bottom: 1px solid #333; padding-bottom: 2px;';
+    return el;
+}
+
+function hint(text) {
+    const el = document.createElement('div');
+    el.textContent = text;
+    el.style.cssText = 'margin: 4px 0; color: #888; font-size: 10px;';
+    return el;
+}
+
+function slider(label, min, max, step, getValue, onChange) {
+    const row = document.createElement('div');
+    row.style.cssText = 'display: flex; align-items: center; gap: 6px; margin: 3px 0;';
+
+    const lbl = document.createElement('span');
+    lbl.textContent = label;
+    lbl.style.cssText = 'flex: 0 0 72px; color: #aaa;';
+    row.appendChild(lbl);
+
+    const input = document.createElement('input');
+    input.type = 'range';
+    input.min = min;
+    input.max = max;
+    input.step = step;
+    input.value = getValue();
+    input.style.cssText = 'flex: 1; min-width: 0;';
+    row.appendChild(input);
+
+    const val = document.createElement('span');
+    val.textContent = Number(getValue()).toFixed(1);
+    val.style.cssText = 'flex: 0 0 40px; text-align: right; color: #fff;';
+    row.appendChild(val);
+
+    input.addEventListener('input', () => {
+        const v = parseFloat(input.value);
+        val.textContent = v.toFixed(1);
+        onChange(v);
+        scheduleSave();
+    });
+
+    debugRows.push({input, val, getValue});
+    return row;
+}
+
+function colorRow(label, getHex, onChange) {
+    const row = document.createElement('div');
+    row.style.cssText = 'display: flex; align-items: center; gap: 6px; margin: 4px 0;';
+
+    const lbl = document.createElement('span');
+    lbl.textContent = label;
+    lbl.style.cssText = 'flex: 0 0 72px; color: #aaa;';
+    row.appendChild(lbl);
+
+    const input = document.createElement('input');
+    input.type = 'color';
+    input.value = getHex();
+    input.style.cssText = 'flex: 0 0 34px; height: 22px; padding: 0; border: none; background: none; cursor: pointer;';
+    row.appendChild(input);
+
+    const val = document.createElement('span');
+    val.textContent = getHex();
+    val.style.cssText = 'flex: 1 1 auto; text-align: right; color: #fff; font-size: 10px;';
+    row.appendChild(val);
+
+    input.addEventListener('input', () => {
+        onChange(input.value);
+        val.textContent = input.value;
+        scheduleSave();
+    });
+
+    debugColors.push({input, val, getHex});
+    return row;
+}
+
+function syncButton() {
+    const row = document.createElement('div');
+    row.style.cssText = 'text-align: right; margin-top: 2px;';
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = '↻ sync from view';
+    btn.style.cssText = 'padding: 2px 6px; background: #333; color: #8cf; border: 1px solid #555; border-radius: 3px; cursor: pointer; font: inherit; font-size: 10px;';
+    btn.addEventListener('click', () => {
+        readCameraFromView();
+        refreshDebugRows();
+        scheduleSave();
+    });
+
+    row.appendChild(btn);
+    return row;
+}
+
+function buttonRow(buttons) {
+    const row = document.createElement('div');
+    row.style.cssText = 'display: flex; gap: 6px; margin-top: 10px;';
+
+    buttons.forEach(({label, onClick}) => {
         const btn = document.createElement('button');
-        btn.className = `rotation-btn rotation-btn--${direction}`;
-        btn.setAttribute('aria-label', label);
-        btn.style.cssText = `
-            width: 52px;
-            height: 52px;
-            border-radius: 50%;
-            border: none;
-            background: rgba(0, 0, 0, 0.55);
-            color: #fff;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            cursor: pointer;
-            user-select: none;
-            -webkit-user-select: none;
-            touch-action: manipulation;
-            padding: 0;
-            transition: background 120ms ease;
-        `;
+        btn.type = 'button';
+        btn.textContent = label;
+        btn.style.cssText = 'flex: 1; padding: 6px 4px; background: #333; color: #fff; border: 1px solid #555; border-radius: 3px; cursor: pointer; font: inherit;';
+        btn.addEventListener('click', onClick);
+        row.appendChild(btn);
+    });
 
-        const icon = document.createElement('img');
-        icon.src = iconSrc;
-        icon.alt = '';
-        icon.draggable = false;
-        icon.style.cssText = 'width:24px;height:24px;pointer-events:none;filter:invert(1);';
-        btn.appendChild(icon);
+    return row;
+}
 
-        // One press = one 45° step. Uses the native 'click' event so it works
-        // identically for mouse, touch, and pointer input.
-        btn.addEventListener('click', (e) => {
-            e.preventDefault();
-            targetYaw += (direction === 'left' ? -ROTATION_STEP : ROTATION_STEP);
+function toggleDebugPanel(force) {
+    const open = force ?? !debugOpen;
+    debugOpen = open;
+    debugPanel.style.display = open ? 'block' : 'none';
 
-            // Brief visual feedback.
-            btn.style.background = 'rgba(0, 0, 0, 0.8)';
-            setTimeout(() => {
-                btn.style.background = 'rgba(0, 0, 0, 0.55)';
-            }, 120);
-        });
-
-        wrap.appendChild(btn);
+    // The model position/rotation overlay + click-to-measure live under D mode.
+    infoVisible = open;
+    ensureInfoOverlay().style.display = open ? 'block' : 'none';
+    if (!open) {
+        hideClickMarker();
+        moveKeys.clear();
     }
 
-    // Reuses the same chevron icons the slideshow already uses.
-    makeButton('left',  'static/images/icons/chevron-left.svg',  'Modell 45° nach links drehen');
-    makeButton('right', 'static/images/icons/chevron-right.svg', 'Modell 45° nach rechts drehen');
-
-    document.body.appendChild(wrap);
-
-}
-
-
-
-// Walks hotspotDefinitions (including nested deepDives) and collects every
-// media reference so it can be preloaded. Returns { images, videos, slideshowDirs }.
-function collectAllHotspotMedia() {
-
-    const images = new Set();
-    const videos = new Set();
-    const slideshowDirs = new Set();
-
-    function collectFromContent(content) {
-
-        if (!content) return;
-
-        (content.images || []).forEach((src) => images.add(src));
-        if (content.video) videos.add(content.video);
-        if (content.logo) images.add(content.logo);
-        if (content.slideshow) slideshowDirs.add(content.slideshow);
-
-        (content.deepDives || []).forEach(collectFromContent);
-
+    if (open) {
+        // If the user orbited in free mode, adopt the current view as the
+        // panel's truth so the sliders match what's on screen.
+        readCameraFromView();
+        refreshDebugRows();
     }
+}
 
-    Object.values(hotspotDefinitions).forEach((defs) => {
-        defs.forEach((def) => {
-            if (def.icon) images.add(def.icon);
-            collectFromContent(def.content);
-        });
+function refreshDebugRows() {
+    debugRows.forEach(({input, val, getValue}) => {
+        const v = getValue();
+        input.value = v;
+        val.textContent = Number(v).toFixed(1);
     });
-
-    return {
-        images: Array.from(images),
-        videos: Array.from(videos),
-        slideshowDirs: Array.from(slideshowDirs)
-    };
-
-}
-
-function preloadImage(src) {
-
-    return new Promise((resolve) => {
-        const img = new Image();
-        img.onload = () => resolve();
-        img.onerror = () => resolve(); // don't let one bad path stall the whole preload
-        img.src = src;
+    debugColors.forEach(({input, val, getHex}) => {
+        const h = getHex();
+        input.value = h;
+        val.textContent = h;
     });
-
 }
 
-// Videos are heavy — "preload" here just means asking the browser to fetch
-// and buffer metadata/data ahead of time via a hidden <video>, rather than
-// blocking on the full file (which could be large).
-function preloadVideo(src) {
-
-    return new Promise((resolve) => {
-        const video = document.createElement('video');
-        video.preload = 'metadata'; // was 'auto' — don't force full buffering during startup
-        video.muted = true;
-        video.style.display = 'none';
-        video.addEventListener('loadedmetadata', () => resolve(), {once: true}); // was 'canplaythrough'
-        video.addEventListener('error', () => resolve(), {once: true});
-        video.src = src;
-        document.body.appendChild(video);
-    });
-
-}
-async function preloadSlideshowDir(dirPath) {
-
-    const imagePaths = await fetchSlideshowImages(dirPath); // already defined elsewhere in this file
-    await Promise.all(imagePaths.map(preloadImage));
-
+function resetDebugState() {
+    clearSavedState();
+    if (DEFAULTS) applyState(DEFAULTS);
 }
 
-// Preloads every hotspot image, video, and slideshow folder, reporting
-// progress through the same loading overlay used for the 3D models.
-async function preloadAllHotspotMedia({onProgress} = {}) {
+// ---- Spherical <-> cartesian around controls.target ---------------------
 
-    const {images, videos, slideshowDirs} = collectAllHotspotMedia();
+function readCameraFromView() {
+    const offset = camera.position.clone().sub(controls.target);
+    const r = offset.length();
+    if (r < 1e-4) return;                    // avoid NaN when camera == target
 
-    const totalItems = images.length + videos.length + slideshowDirs.length;
-    let completedItems = 0;
+    debugCam.distance = r;
+    debugCam.elevation = THREE.MathUtils.radToDeg(
+        Math.asin(THREE.MathUtils.clamp(offset.y / r, -1, 1)));
+    debugCam.azimuth = THREE.MathUtils.radToDeg(Math.atan2(offset.x, offset.z));
+}
 
-    function reportDone() {
-        completedItems++;
-        if (onProgress) onProgress(completedItems, totalItems);
+function applyCameraFromSpherical() {
+    const t = controls.target;
+    const az = THREE.MathUtils.degToRad(debugCam.azimuth);
+    const el = THREE.MathUtils.degToRad(debugCam.elevation);
+    const r = debugCam.distance;
+
+    camera.position.set(
+        t.x + r * Math.cos(el) * Math.sin(az),
+        t.y + r * Math.sin(el),
+        t.z + r * Math.cos(el) * Math.cos(az),
+    );
+    camera.lookAt(t);
+}
+
+// Adopt the current (flown / orbited) camera as the panel's camera, persist it
+// right away and copy a steps.js-ready snippet to the clipboard + console.
+function setCameraFromView() {
+    readCameraFromView();
+    refreshDebugRows();
+    clearTimeout(saveTimer);
+    saveState();
+
+    const f = (v) => `[${v.x.toFixed(3)}, ${v.y.toFixed(3)}, ${v.z.toFixed(3)}]`;
+    const snippet = `camera: {position: ${f(camera.position)}, target: ${f(controls.target)}},`;
+    console.log('[debug] camera set from view & saved:\n' + snippet);
+
+    if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(snippet).catch(() => {});
     }
-
-    const tasks = [
-        ...images.map((src) => preloadImage(src).then(reportDone)),
-        ...videos.map((src) => preloadVideo(src).then(reportDone)),
-        ...slideshowDirs.map((dir) => preloadSlideshowDir(dir).then(reportDone))
-    ];
-
-    await Promise.all(tasks);
-
 }
 
-// Warms up the GPU/shader pipeline for every loaded model by briefly making
-// each one visible and rendering a frame while the loading overlay still
-// covers the screen — this is the "press every button once" trick. It forces
-// three.js to compile shaders and upload textures for each model's materials
-// now, instead of on the first real selectModel() click, which is what
-// causes the visible hitch/stutter the first time a boat is switched to.
-function warmUpAllModels({onProgress} = {}) {
+// Fly the camera (and its look-at target) with U/H/J/K/Z/I while debug is open.
+function updateDebugMovement(dt) {
+    if (!debugOpen || moveKeys.size === 0) return;
 
-    const entries = toggleableModels.filter(Boolean);
-    if (entries.length === 0) return;
+    const fwdIn = (moveKeys.has('KeyU') ? 1 : 0) - (moveKeys.has('KeyJ') ? 1 : 0);
+    const rightIn = (moveKeys.has('KeyK') ? 1 : 0) - (moveKeys.has('KeyH') ? 1 : 0);
+    const upIn = (moveKeys.has('KeyI') ? 1 : 0) - (moveKeys.has('KeyZ') ? 1 : 0);
+    if (!fwdIn && !rightIn && !upIn) return;
 
-    // Remember what's actually visible right now (set by registerToggleableModel),
-    // so it can be restored exactly once warm-up is done.
-    const originalVisibility = toggleableModels.map((entry) => entry ? entry.object.visible : null);
+    // Horizontal heading of the camera
+    camera.getWorldDirection(_mFwd);
+    _mFwd.y = 0;
+    if (_mFwd.lengthSq() < 1e-8) _mFwd.set(0, 0, -1); else _mFwd.normalize();
+    _mRight.crossVectors(_mFwd, _UP).normalize();
 
-    entries.forEach((entry, i) => {
+    _mMove.set(0, 0, 0)
+        .addScaledVector(_mFwd, fwdIn)
+        .addScaledVector(_mRight, rightIn);
+    _mMove.y += upIn;
+    if (_mMove.lengthSq() === 0) return;
+    _mMove.normalize().multiplyScalar(debugMove.speed * dt);
 
-        toggleableModels.forEach((otherEntry) => {
-            if (otherEntry) otherEntry.object.visible = false;
-        });
-        entry.object.visible = true;
+    camera.position.add(_mMove);
+    controls.target.add(_mMove);
 
-        renderer.render(scene, camera); // triggers shader compilation + texture upload for this model
-
-        if (onProgress) onProgress(i + 1, entries.length);
-
-    });
-
-    toggleableModels.forEach((entry, index) => {
-        if (entry) entry.object.visible = originalVisibility[index];
-    });
-
+    readCameraFromView();       // keep sliders (height/angle/distance) in sync
+    refreshDebugRows();
+    scheduleSave();
 }
 
-// Looks up a hotspot definition by its `id` across every model's list.
-// Returns the definition object (with .content, .variant, .icon) or null.
-function findHotspotDefinitionById(id) {
-    for (const modelIndex in hotspotDefinitions) {
-        const defs = hotspotDefinitions[modelIndex];
-        if (!Array.isArray(defs)) continue;
-        const found = defs.find((def) => def.id === id);
-        if (found) return found;
+function logDebugValues() {
+    const f = (n) => Number(n).toFixed(3);
+    const v = (v3) => `[${f(v3.x)}, ${f(v3.y)}, ${f(v3.z)}]`;
+
+    console.log('--- debug values ---');
+    console.log(`// spherical: height=${f(debugCam.elevation)}°  angle=${f(debugCam.azimuth)}°  distance=${f(debugCam.distance)}`);
+    console.log(`camera.position.set(${f(camera.position.x)}, ${f(camera.position.y)}, ${f(camera.position.z)});`);
+    console.log(`controls.target.set(${f(controls.target.x)}, ${f(controls.target.y)}, ${f(controls.target.z)});`);
+    console.log(`// move speed: ${f(debugMove.speed)}`);
+    console.log(`// key light  (intensity=${f(keyLight.intensity)}, position=${v(keyLight.position)})`);
+    console.log(`// fill light (intensity=${f(fillLight.intensity)}, position=${v(fillLight.position)})`);
+    console.log('// localStorage:', DEBUG_STORAGE_KEY);
+}
+
+// ----------------------------------------------------------------------------
+// Print all bodies (meshes) with all associated infos to the console.
+// Output: a summary table, one collapsed group per body, and the complete
+// data as one JSON string (also copied to the clipboard).
+// ----------------------------------------------------------------------------
+const _r3 = (n) => (typeof n === 'number' && Number.isFinite(n) ? Math.round(n * 1000) / 1000 : n);
+const _v3 = (v) => [_r3(v.x), _r3(v.y), _r3(v.z)];
+
+// Rhino attributes may sit on the mesh or on one of its ancestors.
+function findRhinoAttributes(node) {
+    let n = node;
+    while (n) {
+        if (n.userData?.attributes) return n.userData.attributes;
+        n = n.parent;
     }
     return null;
 }
 
-function initLogoClick() {
-
-    const logoEl = document.querySelector('.logo-image');
-    if (!logoEl) {
-        console.warn('Logo element (.logo-image) not found — click-to-reset disabled');
-        return;
+function nodePath(node) {
+    const names = [];
+    let n = node;
+    while (n && n !== modelRoot.parent) {
+        names.push(n.name || n.userData?.attributes?.name || `<${n.type}>`);
+        if (n === modelRoot) break;
+        n = n.parent;
     }
-
-    logoEl.style.cursor = 'pointer';
-
-    logoEl.addEventListener('click', (event) => {
-        event.stopPropagation();     // don't trigger drawer-close-on-outside-click logic
-        selectModel(0);
-    });
-
+    return names.reverse().join(' / ');
 }
 
-// Shared by registerToggleableModel() and registerExtraModel() — applies the
-// same transparency/glass/paint-color fixes to every mesh's material(s) and
-// returns the flat list of materials touched, so both registration paths look
-// visually consistent.
-function applyStandardMaterialFixes(object3D) {
-
-    const materials = [];
-
-    object3D.traverse((node) => {
-
-        if (node.isMesh) {
-
-            const nodeMaterials = Array.isArray(node.material) ? node.material : [node.material];
-
-            nodeMaterials.forEach((mat) => {
-                mat.transparent = true;
-                mat.opacity = 1;
-                mat.side = THREE.DoubleSide;
-
-                if ('transmission' in mat) mat.transmission = 0;
-
-                mat.alphaTest = 0;
-                mat.blending = THREE.NormalBlending;
-                mat.depthWrite = true;
-
-                if (mat.map) flattenTextureAlpha(mat.map);
-
-                if (mat.name === 'Scheiben' || node.name === 'Glass_22') {
-                    mat.color.setHex(0x000000);
-                }
-                if (mat.name === 'PaintDeck_DOS_RAL_9023.003') {
-                    mat.color.setHex(0x505050);
-                }
-                if (mat.name === 'PaintDeck_DOS_RAL_9023.002') {
-                    mat.color.setHex(0x606060);
-                }
-
-                materials.push(mat);
-            });
-
-        }
-
-    });
-
-    return materials;
-
+function describeMaterial(m) {
+    if (!m) return null;
+    const tex = m.map;
+    return {
+        type: m.type,
+        name: m.name || '',
+        color: m.color ? '#' + m.color.getHexString() : null,
+        emissive: m.emissive ? '#' + m.emissive.getHexString() : null,
+        opacity: _r3(m.opacity),
+        transparent: !!m.transparent,
+        depthWrite: m.depthWrite,
+        side: m.side === THREE.DoubleSide ? 'double' : m.side === THREE.BackSide ? 'back' : 'front',
+        roughness: _r3(m.roughness),
+        metalness: _r3(m.metalness),
+        map: tex
+            ? (tex.source?.data?.currentSrc ?? tex.image?.currentSrc ?? tex.image?.src ?? tex.name ?? '(texture)')
+            : null,
+    };
 }
 
-// Same idea as getVariantFoldersForBoat(), but for any base folder name rather
-// than a numbered boat — matches "<baseName>_<n>" folders, e.g. "Extra_1",
-// "Extra_2", sorted numerically by suffix.
-function getVariantFoldersForBase(allFolders, baseName) {
+function collectBodyInfo() {
+    modelRoot.updateMatrixWorld(true);
+    const invRoot = modelRoot.matrixWorld.clone().invert();
+    const bodies = [];
 
-    const pattern = new RegExp(`^${baseName}_(\\d+)$`);
-
-    return allFolders
-        .map((name) => {
-            const match = name.match(pattern);
-            return match ? {name, suffix: parseInt(match[1], 10)} : null;
-        })
-        .filter(Boolean)
-        .sort((a, b) => a.suffix - b.suffix)
-        .map((entry) => entry.name);
-
-}
-
-// Walks every material on the model, records the source image and settings of
-// each texture, then disposes the GPU-side texture objects. Geometries and
-// materials are left untouched — they're cheap.
-function disposeModelTextures(entry) {
-    if (!entry || entry.texturesDisposed) return;
-
-    entry.textureSlots = [];
-
-    entry.object.traverse((node) => {
+    modelRoot.traverse((node) => {
         if (!node.isMesh) return;
 
-        const mats = Array.isArray(node.material) ? node.material : [node.material];
+        const geom = node.geometry;
+        if (geom && !geom.boundingBox) geom.computeBoundingBox();
 
-        mats.forEach((mat) => {
-            for (const key in mat) {
-                const tex = mat[key];
-                if (!tex || !tex.isTexture) continue;
+        let bbox = null;
+        if (geom?.boundingBox) {
+            const b = geom.boundingBox.clone()
+                .applyMatrix4(invRoot.clone().multiply(node.matrixWorld));   // → model space
+            const size = b.getSize(new THREE.Vector3());
+            const center = b.getCenter(new THREE.Vector3());
+            bbox = {min: _v3(b.min), max: _v3(b.max), size: _v3(size), center: _v3(center)};
+        }
 
-                // Keep the image OBJECT, not tex.image.src. GLTFLoader revokes
-                // its internal blob: URLs after a texture is uploaded, so a
-                // URL-based reload silently fails for anything embedded or
-                // Draco-compressed — which is exactly why shared textures were
-                // coming back blank.
-                const img = tex.image;
-                if (!img) continue;
+        const posAttr = geom?.attributes?.position;
+        const triCount = geom
+            ? Math.round((geom.index ? geom.index.count : (posAttr?.count ?? 0)) / 3)
+            : 0;
 
-                entry.textureSlots.push({
-                    material: mat,
-                    key,
-                    image: img,                 // HTMLImageElement / HTMLCanvasElement / ImageBitmap
-                    wrapS: tex.wrapS,
-                    wrapT: tex.wrapT,
-                    magFilter: tex.magFilter,
-                    minFilter: tex.minFilter,
-                    anisotropy: tex.anisotropy,
-                    colorSpace: tex.colorSpace,
-                    flipY: tex.flipY,
-                    repeat: tex.repeat.clone(),
-                    offset: tex.offset.clone(),
-                    rotation: tex.rotation,
-                    center: tex.center.clone()
-                });
+        const mats = (Array.isArray(node.material) ? node.material : [node.material]).map(describeMaterial);
+        const attrs = findRhinoAttributes(node);
+        const layer = layerInfo.get(node.userData.layerKey);
 
-                mat[key] = null;
-                tex.dispose();
-            }
+        const worldPos = new THREE.Vector3();
+        node.getWorldPosition(worldPos);
 
-            mat.needsUpdate = true;
+        // userData without the heavy / circular bits we already report separately
+        const {attributes: _a, ...userDataRest} = node.userData ?? {};
+        let userDataSafe;
+        try { userDataSafe = JSON.parse(JSON.stringify(userDataRest)); } catch (e) { userDataSafe = '(not serialisable)'; }
+
+        bodies.push({
+            index: bodies.length,
+            name: node.name || attrs?.name || '(unnamed)',
+            path: nodePath(node),
+            uuid: node.uuid,
+            modelId: node.userData.modelId ?? null,
+            parts: partNamesForNode(node),
+            layer: layer?.label ?? null,
+            layerKey: node.userData.layerKey ?? null,
+            layerColor: layer?.color ? `rgb(${layer.color.r},${layer.color.g},${layer.color.b})` : null,
+            visible: node.visible,
+            visibleInHierarchy: (() => { let n = node; while (n) { if (!n.visible) return false; n = n.parent; } return true; })(),
+            castShadow: node.castShadow,
+            receiveShadow: node.receiveShadow,
+            isSafetyNet: !!node.userData.isSafetyNet,
+            isWallHazard: !!node.userData.isWallHazard,
+            position: _v3(node.position),
+            worldPosition: _v3(worldPos),
+            rotationDeg: [node.rotation.x, node.rotation.y, node.rotation.z].map((r) => _r3(THREE.MathUtils.radToDeg(r))),
+            scale: _v3(node.scale),
+            vertices: posAttr?.count ?? 0,
+            triangles: triCount,
+            boundingBoxModelSpace: bbox,
+            materials: mats,
+            rhinoAttributes: attrs ? JSON.parse(JSON.stringify(attrs, (k, v) => (typeof v === 'bigint' ? String(v) : v))) : null,
+            userData: userDataSafe,
         });
     });
 
-    entry.object.visible = false;
-    entry.texturesDisposed = true;
-    currentlyDisposedEntry = entry;
-
-    console.log(`Disposed ${entry.textureSlots.length} texture(s) for "${entry.name}"`);
+    return bodies;
 }
 
-// Rebuilds every texture from the snapshot and re-attaches it to its material.
-// Synchronous — no loading, no fetching, just a fresh GPU upload of image data
-// the browser already has decoded in memory.
-function restoreModelTextures(entry) {
-    if (!entry) entry = currentlyDisposedEntry;
-    if (!entry || !entry.texturesDisposed) return;
+function logAllBodies() {
+    const bodies = collectBodyInfo();
 
-    // Textures are often shared across several materials in GLTF exports.
-    // Cache the rebuilt texture by source image so a shared image only
-    // uploads to the GPU once instead of N times.
-    const texByImage = new Map();
+    console.group(`[bodies] ${bodies.length} meshes`);
 
-    entry.textureSlots.forEach((slot) => {
-        const img = slot.image;
+    console.table(bodies.map((b) => ({
+        '#': b.index,
+        name: b.name,
+        model: b.modelId,
+        parts: b.parts,
+        layer: b.layer,
+        visible: b.visibleInHierarchy,
+        tris: b.triangles,
+        size: b.boundingBoxModelSpace ? b.boundingBoxModelSpace.size.join(' × ') : '',
+        center: b.boundingBoxModelSpace ? b.boundingBoxModelSpace.center.join(', ') : '',
+        material: b.materials.map((m) => `${m?.type}${m?.color ? ' ' + m.color : ''}`).join(' | '),
+    })));
 
-        let tex = texByImage.get(img);
-
-        if (!tex) {
-            if (img instanceof HTMLCanvasElement) {
-                tex = new THREE.CanvasTexture(img);
-            } else {
-                tex = new THREE.Texture(img);
-            }
-
-            tex.wrapS = slot.wrapS;
-            tex.wrapT = slot.wrapT;
-            tex.magFilter = slot.magFilter;
-            tex.minFilter = slot.minFilter;
-            tex.anisotropy = slot.anisotropy;
-            tex.colorSpace = slot.colorSpace;
-            tex.flipY = slot.flipY;
-            tex.repeat.copy(slot.repeat);
-            tex.offset.copy(slot.offset);
-            tex.rotation = slot.rotation;
-            tex.center.copy(slot.center);
-            tex.needsUpdate = true;
-
-            texByImage.set(img, tex);
-        }
-
-        slot.material[slot.key] = tex;
-        slot.material.needsUpdate = true;
+    bodies.forEach((b) => {
+        console.groupCollapsed(`#${b.index} ${b.name}  [${b.parts}]  (${b.layer ?? 'no layer'})`);
+        console.log(b);
+        console.groupEnd();
     });
 
-    entry.textureSlots = null;
-    entry.texturesDisposed = false;
-    entry.object.visible = true;
-    if (currentlyDisposedEntry === entry) currentlyDisposedEntry = null;
+    const json = JSON.stringify(bodies, null, 2);
+    console.log(`[bodies] full JSON (${json.length} chars):\n` + json);
+    console.groupEnd();
 
-    console.log(`Restored textures for "${entry.name}"`);
+    if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(json).catch(() => {});
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Click-to-show-position marker
+// Left-click on the model surface → a green dot appears there with its coords.
+// ----------------------------------------------------------------------------
+function onCanvasClick(event) {
+
+    // Click-to-measure only works while the debug panel is open.
+    if (!debugOpen) return;
+
+    // Ignore orbit drags.
+    if (Math.hypot(event.clientX - downX, event.clientY - downY) > 5) return;
+
+    const rect = renderer.domElement.getBoundingClientRect();
+
+    pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+    pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+    raycaster.setFromCamera(pointer, camera);
+
+    const hits = raycaster
+        .intersectObject(modelRoot, true)
+        .filter((h) => h.object !== clickMarker);
+
+    if (hits.length === 0) {
+        hideClickMarker();
+        return;
+    }
+
+    const hitObj = hits[0].object;
+    const world = hits[0].point;
+    const local = modelRoot.worldToLocal(world.clone());
+
+    const nodeName =
+        hitObj.name ||
+        hitObj.parent?.name ||
+        '?';
+
+    const parts = partNamesForNode(hitObj);
+
+    const layer =
+        layerInfo.get(hitObj.userData.layerKey)?.label ??
+        '(none)';
+
+    const mat = Array.isArray(hitObj.material)
+        ? hitObj.material[0]
+        : hitObj.material;
+
+    const materialInfo = mat
+        ? `${mat.type}
+name=${mat.name || '(unnamed)'}
+color=#${mat.color?.getHexString?.() ?? 'n/a'}
+map=${!!mat.map}
+transparent=${mat.transparent}
+opacity=${mat.opacity}`
+        : '(none)';
+
+    const textureInfo =
+        mat?.map?.source?.data?.currentSrc ??
+        mat?.map?.image?.currentSrc ??
+        mat?.map?.image?.src ??
+        '(none)';
+
+    const labelText =
+        `x ${local.x.toFixed(3)}\n` +
+        `y ${local.y.toFixed(3)}\n` +
+        `z ${local.z.toFixed(3)}\n\n` +
+        `part: ${parts}\n` +
+        `layer: ${layer}\n` +
+        `node: ${nodeName}\n\n` +
+        `material:\n${materialInfo}\n\n` +
+        `texture:\n${textureInfo}`;
+
+    placeClickMarker(local, labelText);
+}
+
+// Right-click (D mode): copy the clicked surface point as a steps.js position.
+function onCanvasRightClick(event) {
+    event.preventDefault();
+    if (!debugOpen) return;
+
+    const rect = renderer.domElement.getBoundingClientRect();
+    pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+    pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+    raycaster.setFromCamera(pointer, camera);
+    const hits = raycaster
+        .intersectObject(modelRoot, true)
+        .filter((h) => h.object !== clickMarker);
+    if (hits.length === 0) return;
+
+    const local = modelRoot.worldToLocal(hits[0].point.clone());
+    const f = (v) => (v === 0 ? 0 : v).toFixed(4);   // avoid a stray "-0.0000"
+    const snippet = `position: [${f(local.x)}, ${f(local.y)}, ${f(local.z)}],`;
+
+    if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(snippet).catch(() => {});
+    }
+
+    placeClickMarker(local, `copied to clipboard:\n${snippet}`);
+}
+
+// Walk up from a clicked mesh to find the part name(s) it belongs to.
+function partNamesForNode(node) {
+    let n = node;
+    while (n) {
+        const groups = nodeGroups.get(n);
+        if (groups && groups.size) return [...groups].join(', ');
+        n = n.parent;
+    }
+    return '(unassigned)';
+}
+
+// ----------------------------------------------------------------------------
+// Center of every body in the 4 hazard layers, in model space
+// (same coordinates as hotspot positions in steps.js).
+// ----------------------------------------------------------------------------
+const HAZARD_LAYERS = [
+    'Absturzkante an Wandöffnung',
+    'Absturzkante an Bodenöffnung',
+    'Absturzkante an Dach',
+    'Absturz in Konstruktion',
+];
+
+function logLayerPositions() {
+    modelRoot.updateMatrixWorld(true);
+    const invRoot = modelRoot.matrixWorld.clone().invert();
+    const f = (n) => (n === 0 ? 0 : n).toFixed(4);
+
+    // Body = nearest ancestor-or-self carrying Rhino attributes,
+    // never the loaded root (the node whose parent is modelRoot).
+    const bodyOf = (mesh) => {
+        let n = mesh;
+        while (n && n.parent !== modelRoot) {
+            if (n.userData?.attributes) return n;
+            n = n.parent;
+        }
+        return mesh;                                    // fallback: the mesh itself
+    };
+
+    const meshBox = (mesh) => {
+        if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+        return mesh.geometry.boundingBox.clone()
+            .applyMatrix4(invRoot.clone().multiply(mesh.matrixWorld));   // → model space
+    };
+
+    const lines = [];
+
+    layerInfo.forEach((info) => {
+        const label = (info.label ?? '').toLowerCase();
+        if (!HAZARD_LAYERS.some((l) => label === l.toLowerCase())) return;
+
+        const meshes = [...info.meshes].filter((m) => m.geometry);
+
+        // 1) group meshes by body
+        let groups = new Map();                         // node -> Box3
+        meshes.forEach((mesh) => {
+            const body = bodyOf(mesh);
+            if (!groups.has(body)) groups.set(body, new THREE.Box3());
+            groups.get(body).union(meshBox(mesh));
+        });
+
+        // 2) everything collapsed into one body -> use each mesh separately
+        let mode = 'bodies';
+        if (groups.size === 1 && meshes.length > 1) {
+            mode = 'meshes (no per-body info found)';
+            groups = new Map(meshes.map((m) => [m, meshBox(m)]));
+        }
+
+        console.log(`[${info.label}] ${meshes.length} meshes -> ${groups.size} ${mode}`);
+
+        const rows = [...groups].map(([node, box]) => {
+            const c = box.getCenter(new THREE.Vector3());
+            const name = node.name || node.userData?.attributes?.name || node.uuid.slice(0, 8);
+            return {
+                name,
+                c,
+                line: `position: [${f(c.x)}, ${f(c.y)}, ${f(c.z)}],  // ${name}`,
+            };
+        }).sort((a, b) => a.name.localeCompare(b.name));
+
+        console.groupCollapsed(`${info.label} (${rows.length})`);
+        console.table(rows.map((r) => ({name: r.name, x: +f(r.c.x), y: +f(r.c.y), z: +f(r.c.z)})));
+        console.groupEnd();
+
+        lines.push(`// ${info.label} (${rows.length})`, ...rows.map((r) => r.line), '');
+    });
+
+    if (!lines.length) {
+        console.warn('[hazard centers] no matching layers – check HAZARD_LAYERS against the Layers panel');
+        return;
+    }
+
+    const text = lines.join('\n');
+    console.log(text);
+    navigator.clipboard?.writeText(text).catch(() => {});
+}
+
+function ensureClickMarker() {
+    if (clickMarker) return clickMarker;
+    clickMarker = new THREE.Mesh(
+        new THREE.SphereGeometry(0.06 * MODEL_SCALE, 12, 12),
+        new THREE.MeshBasicMaterial({color: 0x00ff00, depthTest: false}),
+    );
+    clickMarker.name = 'click-marker';
+    clickMarker.visible = false;
+    modelRoot.add(clickMarker);
+    return clickMarker;
+}
+
+function ensureClickLabel() {
+    if (clickLabel) return clickLabel;
+    clickLabel = document.createElement('div');
+    clickLabel.id = 'click-label';
+    clickLabel.style.cssText = `
+        position: absolute; pointer-events: none; color:#0f0;
+        background: rgba(0,0,0,0.75); padding:3px 7px; border-radius:4px;
+        font: 11px/1.3 ui-monospace, Menlo, monospace; z-index: 9000;
+        display:none; white-space: pre;
+    `;
+    stageEl.appendChild(clickLabel);
+    return clickLabel;
+}
+
+function placeClickMarker(local, labelText) {
+    ensureClickMarker();
+    clickMarker.position.copy(local);
+    clickMarker.visible = true;
+    clickLocal.copy(local);
+
+    ensureClickLabel();
+    clickLabel.textContent = labelText;
+    clickLabel.style.display = '';
+    clickLabel.style.left = '0px';
+    clickLabel.style.top = '0px';
+}
+
+function hideClickMarker() {
+    if (clickMarker) clickMarker.visible = false;
+    if (clickLabel) clickLabel.style.display = 'none';
+}
+
+function updateClickOverlay() {
+    if (!clickMarker || !clickMarker.visible || !clickLabel) return;
+    clickMarker.getWorldPosition(_p);          // follows the model as it rotates
+    _p.project(camera);
+    if (_p.z > 1) { clickLabel.style.display = 'none'; return; }
+    const w = stageEl.clientWidth, h = stageEl.clientHeight;
+    clickLabel.style.display = '';
+    clickLabel.style.left = `${(_p.x * 0.5 + 0.5) * w}px`;
+    clickLabel.style.top = `${(-_p.y * 0.5 + 0.5) * h}px`;
+}
+
+// ----------------------------------------------------------------------------
+// Model info overlay  (active while the debug (D) panel is open)
+// Shows the model's position and its current rotation, updated every frame.
+// ----------------------------------------------------------------------------
+let _infoVec = new THREE.Vector3();
+
+function ensureInfoOverlay() {
+    let el = $('model-info-overlay');
+    if (el) return el;
+    el = document.createElement('div');
+    el.id = 'model-info-overlay';
+    el.style.cssText = `
+        position: fixed; top: 12px; right: 12px;
+        background: rgba(20,20,20,0.85); color: #0f0;
+        padding: 10px 12px; border-radius: 6px;
+        font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+        z-index: 10001; display: none; min-width: 190px;
+        box-shadow: 0 4px 16px rgba(0,0,0,0.45); user-select: none;
+        white-space: pre; pointer-events: none;
+    `;
+    document.body.appendChild(el);
+    return el;
+}
+
+function updateInfoOverlay() {
+    if (!infoVisible) return;
+    const el = $('model-info-overlay');
+    if (!el) return;
+
+    modelRoot.updateMatrixWorld();
+    _infoVec.setFromMatrixPosition(modelRoot.matrixWorld);
+    const norm = THREE.MathUtils.radToDeg(modelRoot.rotation.y) % 360;
+    const rotDeg = ((norm + 540) % 360) - 180;              // wrap to -180..180
+
+    el.textContent =
+        `model:  ${CONFIG.models.map((m) => m.id).join(', ')}\n` +
+        `position: ${_infoVec.x.toFixed(3)}, ${_infoVec.y.toFixed(3)}, ${_infoVec.z.toFixed(3)}\n` +
+        `rotation Y: ${rotDeg.toFixed(2)}°   target: ${THREE.MathUtils.radToDeg(targetYaw).toFixed(2)}°\n` +
+        `camera: ${camera.position.x.toFixed(2)}, ${camera.position.y.toFixed(2)}, ${camera.position.z.toFixed(2)}`;
+}
+
+// ----------------------------------------------------------------------------
+// Table rotation (encoder) — unchanged behaviour: /stream sends the angle in °
+// ----------------------------------------------------------------------------
+function initServerSentEvents() {
+    if (!CONFIG.rotationFromEncoder) return;
+
+    const es = new EventSource('/stream');
+    es.onmessage = (event) => {
+        if (freeMode) return;                              // free camera owns the view
+        if (!event.data || event.data === '[]') return;
+        const deg = parseFloat(event.data.replace('[', '').replace(']', ''));
+        if (!Number.isNaN(deg)) {
+            targetYaw = THREE.MathUtils.degToRad(deg);
+            checkRotateTrigger(deg);        // screensaver: model moved → leave step 0
+        }
+    };
+}
+
+// ----------------------------------------------------------------------------
+// Render loop
+// ----------------------------------------------------------------------------
+function animate() {
+    const now = performance.now();
+    const dt = Math.min((now - lastFrameTime) / 1000, 0.1);
+    lastFrameTime = now;
+
+    const t = 1 - Math.exp(-rotationLerpSpeed * dt);
+    modelRoot.rotation.y = lerpAngle(modelRoot.rotation.y, targetYaw, t);
+
+    updateDebugMovement(dt);
+    controls.update();
+    applyViewShift(dt);
+    modelRoot.updateMatrixWorld();
+    updateHotspots();
+    updateInfoOverlay();
+    updateClickOverlay();
+
+    renderer.render(scene, camera);
 }
