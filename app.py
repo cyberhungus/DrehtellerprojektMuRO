@@ -3,18 +3,25 @@ import time
 import json
 import math
 import os
+import re
+import hashlib
 import socket
 import platform
 import subprocess
 import webbrowser
 import argparse
 import logging
+from urllib.parse import urljoin, urlparse, urldefrag
+
+import requests
+from bs4 import BeautifulSoup
 
 import serial
 import serial.tools.list_ports
 
 import flask.cli
 from flask import Flask, render_template, Response, jsonify, request, abort
+from flask import send_from_directory
 from flask_cors import CORS
 
 ALLOWED_IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp'}
@@ -340,6 +347,300 @@ def list_images():
 def api_final():
     return jsonify({"final": FINAL_MODE})
 
+@app.route('/clickdummy')
+def clickdummy():
+    return send_from_directory(
+        os.path.join(app.static_folder, 'BGBAU', 'clickdummy'),
+        'clickdummy.html')
+
+@app.route('/bgbau')
+def bgbau_site():
+    return send_from_directory(
+        os.path.join(app.static_folder, 'BGBAU-Website', 'BGBAU'),
+        'index.html'
+    )
+
+@app.route('/bgbau/<path:path>')
+def bgbau_assets(path):
+    return send_from_directory(
+        os.path.join(app.static_folder, 'BGBAU-Website', 'BGBAU'),
+        path
+    )
+@app.route('/www.bgbau.de/<path:path>')
+def bgbau_mirror(path):
+    root = os.path.join(app.static_folder, 'BGBAU-Website')
+
+    full_path = os.path.join(root, 'www.bgbau.de', path)
+
+    if os.path.isfile(full_path):
+        directory = os.path.dirname(full_path)
+        filename = os.path.basename(full_path)
+        return send_from_directory(directory, filename)
+
+    abort(404)
+
+
+# ---- Website mirroring ----
+# Downloads a page plus its CSS/images/fonts to static/mirrors/<name>/ and rewrites
+# all references to local copies, so it can be shown in an <iframe> from our own
+# origin (no X-Frame-Options / CSP frame-ancestors problems, works offline).
+MIRROR_DIR = os.path.join(app.root_path, 'static', 'mirrors')
+MIRROR_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36'
+}
+MIRROR_NAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,40}$')   # also blocks path traversal
+CSS_URL_RE = re.compile(r'url\(\s*[\'"]?(?!data:)([^\'")]+)[\'"]?\s*\)')
+IMPORT_RE = re.compile(r'@import\s+([\'"])([^\'"]+)\1')   # @import "file.css" (url(...) form is covered above)
+
+# Tiny replacement for Bootstrap's collapse JS, injected into mirrored pages whose
+# scripts were stripped: makes accordions / FAQ sections and collapsible menus work.
+ACCORDION_JS = """
+(function () {
+  function setState(panel, open) {
+    panel.classList.toggle('show', open);
+    document.querySelectorAll('[data-bs-target="#' + panel.id + '"]').forEach(function (b) {
+      b.classList.toggle('collapsed', !open);
+      b.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+  }
+  document.addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-bs-toggle="collapse"]');
+    if (!btn) {
+      var a = e.target.closest('a[href="#"]');
+      if (a) e.preventDefault();
+      return;
+    }
+    e.preventDefault();
+    var sel = btn.getAttribute('data-bs-target') || btn.getAttribute('href');
+    var panel = sel ? document.querySelector(sel) : null;
+    if (!panel) return;
+    var open = !panel.classList.contains('show');
+    var parentSel = panel.getAttribute('data-bs-parent');
+    if (open && parentSel) {
+      var parent = document.querySelector(parentSel);
+      if (parent) parent.querySelectorAll('.collapse.show').forEach(function (el) {
+        if (el !== panel) setState(el, false);
+      });
+    }
+    setState(panel, open);
+  });
+})();
+"""
+
+# Sites to mirror automatically at startup. Each is shown at /mirror/<name>/
+# MIRROR_REFRESH = False: only download if not mirrored yet (safe offline at the event)
+# MIRROR_REFRESH = True:  re-download on every start (needs internet)
+MIRROR_REFRESH = False
+MIRROR_SITES = [
+    {
+        "name": "bim-safety-check",
+        "url": "https://www.bgbau.de/themen/sicherheit-und-gesundheit/arbeitsschutz-organisieren/bim-safety-check",
+        "keep_scripts": False,   # set True if the page needs its JavaScript
+    },
+]
+
+
+def mirror_site(url, name, keep_scripts=False):
+    """Download a page plus its assets to static/mirrors/<name>/ and rewrite links to local copies."""
+    site_dir = os.path.join(MIRROR_DIR, name)
+    assets_dir = os.path.join(site_dir, 'assets')
+    os.makedirs(assets_dir, exist_ok=True)
+
+    session = requests.Session()
+    session.headers.update(MIRROR_HEADERS)
+    cache = {}
+
+    skipped = []
+
+    def localize_css(css, base_url):
+        """Rewrite url(...) and @import "..." in CSS text so they point to local copies."""
+        def url_repl(m):
+            return f"url('{save_asset(urljoin(base_url, m.group(1).strip()))}')"
+
+        def import_repl(m):
+            return f'@import "{save_asset(urljoin(base_url, m.group(2).strip()))}"'
+
+        css = IMPORT_RE.sub(import_repl, css)
+        return CSS_URL_RE.sub(url_repl, css)
+
+    def save_asset(asset_url):
+        """Download one asset, return its local URL (or the original on failure).
+        Keeps #fragments, which SVG sprites need (e.g. sprite.svg#icon-arrow)."""
+        asset_url, fragment = urldefrag(asset_url)
+        suffix = f'#{fragment}' if fragment else ''
+
+        if not asset_url.startswith(('http://', 'https://')):
+            return asset_url + suffix
+        if asset_url in cache:
+            return cache[asset_url] + suffix
+
+        ext = os.path.splitext(urlparse(asset_url).path)[1].lower()[:6]
+        fname = hashlib.sha1(asset_url.encode()).hexdigest()[:16] + ext
+        local = f'/mirror/{name}/assets/{fname}'
+        cache[asset_url] = local        # register first, so CSS files importing each other can't loop
+
+        try:
+            r = session.get(asset_url, timeout=15)
+            r.raise_for_status()
+        except requests.RequestException as e:
+            print(f"  skip {asset_url}: {e}")
+            skipped.append(asset_url)
+            cache[asset_url] = asset_url
+            return asset_url + suffix
+
+        content = r.content
+
+        # CSS: rewrite url(...) references (fonts, background images, icons, ...).
+        # Decode as UTF-8 ourselves: requests assumes ISO-8859-1 for text/css without a
+        # charset, which garbles icon-font characters in `content: "..."`.
+        if ext == '.css' or 'text/css' in r.headers.get('Content-Type', ''):
+            css = r.content.decode('utf-8', errors='replace')
+            content = localize_css(css, asset_url).encode('utf-8')
+
+        with open(os.path.join(assets_dir, fname), 'wb') as f:
+            f.write(content)
+
+        return local + suffix
+
+    resp = session.get(url, timeout=15)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.content, 'html.parser')   # bytes: lets bs4 read the page's own charset
+
+    for base in soup.find_all('base'):
+        base.decompose()
+
+    if not keep_scripts:
+        for s in soup.find_all('script'):
+            s.decompose()
+    else:
+        for s in soup.find_all('script', src=True):
+            s['src'] = save_asset(urljoin(url, s['src']))
+            s.attrs.pop('integrity', None)
+
+    for tag in soup.find_all('link', href=True):
+        rel = ' '.join(tag.get('rel', []))
+        if any(k in rel for k in ('stylesheet', 'icon', 'preload')):
+            tag['href'] = save_asset(urljoin(url, tag['href']))
+            tag.attrs.pop('integrity', None)
+
+    for tag in soup.find_all(['img', 'source', 'video', 'audio'], src=True):
+        if not tag['src'].startswith('data:'):
+            tag['src'] = save_asset(urljoin(url, tag['src']))
+
+    # lazy-loaded images (never iframes: those are YouTube etc. and need internet anyway)
+    for tag in soup.find_all('img', attrs={'data-src': True}):
+        if not tag['data-src'].startswith('data:'):
+            tag['src'] = save_asset(urljoin(url, tag['data-src']))
+
+    def localize_srcset(value):
+        parts = []
+        for candidate in value.split(','):
+            bits = candidate.strip().split()
+            if not bits or bits[0].startswith('data:'):
+                continue
+            bits[0] = save_asset(urljoin(url, bits[0]))
+            parts.append(' '.join(bits))
+        return ', '.join(parts)
+
+    for tag in soup.find_all(srcset=True):          # <img srcset> and <picture><source srcset>
+        tag['srcset'] = localize_srcset(tag['srcset'])
+
+    # SVG <use href="sprite.svg#icon"> / <image href="...">
+    for tag in soup.find_all(['use', 'image']):
+        for attr in ('href', 'xlink:href'):
+            val = tag.get(attr)
+            if val and not val.startswith(('#', 'data:')):
+                tag[attr] = save_asset(urljoin(url, val))
+
+    for tag in soup.find_all(style=True):           # inline style="background:url(...)"
+        tag['style'] = localize_css(tag['style'], url)
+
+    for tag in soup.find_all('style'):              # <style> blocks
+        if tag.string:
+            tag.string = localize_css(tag.string, url)
+
+    # Remove cookie banners / consent overlays. The CookieFirst banner itself is created by
+    # a script (already stripped); what stays in the HTML are the consent texts and
+    # "Cookies akzeptieren" buttons on top of the YouTube embeds. The video thumbnail stays.
+    for tag in soup.select('.cookie-overlay-image__container, [id^="cookiefirst"], '
+                           '[class*="cookiefirst-root"], [class*="cookie-banner"], '
+                           '[class*="cookie-notice"], #CybotCookiebotDialog'):
+        tag.decompose()
+    for tag in soup.find_all('iframe', attrs={'data-cookiefirst-category': True}):
+        tag.decompose()      # empty consent-gated iframes (need internet anyway)
+
+    # Make remaining links/forms inert so the kiosk can't navigate away
+    for a in soup.find_all('a', href=True):
+        if not a['href'].startswith('#'):
+            a['href'] = '#'
+    for form in soup.find_all('form'):
+        form['action'] = '#'
+
+    # Scripts are stripped -> add a small accordion/collapse handler so the FAQ works
+    if not keep_scripts and soup.body:
+        js = soup.new_tag('script')
+        js.string = ACCORDION_JS
+        soup.body.append(js)
+
+    with open(os.path.join(site_dir, 'index.html'), 'w', encoding='utf-8') as f:
+        f.write(str(soup))
+
+    return {"name": name, "source": url, "assets": len(cache), "skipped": skipped}
+
+
+def ensure_mirrors():
+    """Mirror every site in MIRROR_SITES that isn't downloaded yet (or all, if MIRROR_REFRESH)."""
+    for site in MIRROR_SITES:
+        name = site["name"]
+        index_file = os.path.join(MIRROR_DIR, name, 'index.html')
+
+        if os.path.isfile(index_file) and not MIRROR_REFRESH:
+            print(f"Mirror '{name}' already present, skipping download.")
+            continue
+
+        print(f"Mirroring {site['url']} -> /mirror/{name}/ ...")
+        try:
+            result = mirror_site(site["url"], name, keep_scripts=site.get("keep_scripts", False))
+            print(f"Mirror '{name}' done ({result['assets']} assets, {len(result['skipped'])} skipped).")
+        except Exception as e:
+            # Don't crash the kiosk if we're offline or the site is down
+            print(f"Mirror '{name}' failed: {e}")
+
+
+@app.route('/api/mirror', methods=['POST'])
+def api_mirror():
+    """POST {"url": "https://...", "name": "bgbau", "keep_scripts": false}"""
+    data = request.get_json(silent=True) or {}
+    url = data.get('url', '')
+    name = data.get('name', '')
+
+    if not url.startswith(('http://', 'https://')):
+        return jsonify({"error": "url must start with http:// or https://"}), 400
+    if not MIRROR_NAME_RE.match(name):
+        return jsonify({"error": "name must be 1-40 chars: letters, digits, _ or -"}), 400
+
+    try:
+        result = mirror_site(url, name, keep_scripts=bool(data.get('keep_scripts')))
+    except requests.RequestException as e:
+        return jsonify({"error": f"download failed: {e}"}), 502
+
+    result["iframe_src"] = f"/mirror/{name}/"
+    return jsonify(result)
+
+
+@app.route('/mirror/<name>/')
+def mirror_index(name):
+    if not MIRROR_NAME_RE.match(name):
+        abort(404)
+    return send_from_directory(os.path.join(MIRROR_DIR, name), 'index.html')
+
+
+@app.route('/mirror/<name>/<path:path>')
+def mirror_assets(name, path):
+    if not MIRROR_NAME_RE.match(name):
+        abort(404)
+    return send_from_directory(os.path.join(MIRROR_DIR, name), path)
+
 
 @app.route('/stream')
 def stream():
@@ -432,6 +733,8 @@ def open_browser_kiosk(url):
 
 
 def main():
+    ensure_mirrors()
+
     flask_thread = threading.Thread(target=run_flask, daemon=True)
     flask_thread.start()
 

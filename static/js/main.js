@@ -15,8 +15,56 @@ import {StepFlow} from './step-engine.js';
 // Meshes and hotspots both live under modelRoot, so they scale together.
 const MODEL_SCALE = 0.01;
 
+// Green of the safety objects. Paste the exact hex from steps.js (tint) or the 3dm material.
+const SAFETY_GREEN = "#b5f3af";   // placeholder, replace with your safety-object green
+const GROUND_COLOR =  '#9a9a9a';  // Grundfläche: warm light grey, different from the white building
+const BG_COLOR =  '#d3e6f5';
 // Where the debug panel persists its camera/light values across reloads.
 const DEBUG_STORAGE_KEY = 'debug.cameraLights.v1';
+
+// Shadow map types exposed in the debug panel.
+const SHADOW_TYPES = {
+    'Basic (hard)': THREE.BasicShadowMap,
+    'PCF':          THREE.PCFShadowMap,
+    'PCF Soft':     THREE.PCFSoftShadowMap,
+    'VSM':          THREE.VSMShadowMap,
+};
+
+// Debug light-direction arrows
+const lightViz = new THREE.Group();          // added to the scene on first use
+let lightVizItems = [];                      // { light, arrow, dot }
+
+function shadowTypeName(type) {
+    for (const [name, t] of Object.entries(SHADOW_TYPES)) {
+        if (t === type) return name;
+    }
+    return 'PCF Soft';
+}
+
+function applyShadowType(name) {
+    const type = SHADOW_TYPES[name];
+    if (type === undefined || type === renderer.shadowMap.type) return;
+
+    renderer.shadowMap.type = type;
+    renderer.shadowMap.needsUpdate = true;
+
+    // Materials need recompiling when the shadow sampling changes.
+    scene.traverse((obj) => {
+        if (!obj.material) return;
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        mats.forEach((m) => { if (m) m.needsUpdate = true; });
+    });
+}
+
+function applyShadowIntensity(light, v) {
+    // LightShadow.intensity requires three.js r165+
+    if (!('intensity' in light.shadow)) {
+        console.warn('[shadows] shadow.intensity not supported by this three.js version');
+        return;
+    }
+    light.shadow.intensity = v;
+    light.shadow.needsUpdate = true;
+}
 
 // Debug fly-keys (only active while the debug panel is open):
 //   U forward · J back · H left · K right · I up · Z down
@@ -49,7 +97,7 @@ let websiteBtnEl = null;
 
 
 let renderer, scene, camera, controls;
-let keyLight, fillLight;                     // exposed for the debug panel
+let keyLight, fillLight, sun2Light;          // exposed for the debug panel
 const modelRoot = new THREE.Group();         // everything rotates with the table
 const nodeGroups = new Map();                // Object3D -> Set<partName>
 const partNodes = new Map();                 // partName -> Set<mesh> (for transparency)
@@ -64,15 +112,24 @@ let clickLabel = null;                      // HTML label showing the coords
 let downX = 0, downY = 0;                 // pointer-down position (to ignore drags)
 
 // Rhino layers (3dm) — shown/toggled in the debug panel
-const layerInfo = new Map();                 // key -> { label, color, rhinoVisible, meshes:Set<Mesh> }
+const modelLayers = new Map();               // modelId -> Rhino layer table (for point objects)
+const layerInfo = new Map();               // key -> { label, color, rhinoVisible, meshes:Set<Mesh> }
 const hiddenLayers = new Set();              // layer keys switched off in the debug panel
 let currentStep = null;                      // so layer toggles can re-apply step visibility
 let layerSectionEl = null;
 
 let flow;
 let freeMode = false;
+// World-space Y of the model's lowest point — used to keep the 360° camera above the floor.
+let floorY = 0;
+// World-space height of the visible walkable floor above the model's bounding-box
+// minimum. The 360° camera is clamped to this height so it can't sink into the
+// ground. Units are world space (i.e. AFTER MODEL_SCALE), so small numbers here.
+const FLOOR_OFFSET = 2;   // ← tune to your ground/terrace mesh
 
-let targetYaw = 0;                           // radians, from the encoder
+let targetYaw = 0;
+let lastAcceptedDeg = null;
+const ENCODER_DEADBAND_DEG = 0.3;           // ignore encoder changes smaller than this                           // radians, from the encoder
 const rotationLerpSpeed = CONFIG.rotationLerpSpeed ?? 4.5;
 let lastFrameTime = performance.now();       // THREE.Clock is deprecated
 
@@ -91,6 +148,35 @@ const _mMove = new THREE.Vector3();
 const _UP = new THREE.Vector3(0, 1, 0);
 let DEFAULTS = null;                         // captured once at init
 let saveTimer = null;
+
+// Gefahrstoffe colours: overrides set in the debug panel (partName -> '#rrggbb')
+const gfColors = {};
+const GF_DEFAULTS = (() => {
+    const out = {};
+    CONFIG.steps.forEach((s) =>
+        Object.entries(s.tint ?? {}).forEach(([k, hex]) => {
+            if (k.startsWith('gf_') && !(k in out)) out[k] = hex;
+        }));
+    return out;
+})();
+
+
+// Page shown in the website overlay (btn-web). Relative, so it works on localhost and 127.0.0.1 alike.
+const WEBSITE_URL = '/mirror/bim-safety-check/';
+
+function reapplyTint() {
+    if (!currentStep) return;
+    applyTransparency(currentStep);   // restores authored materials first
+    applyTint(currentStep);
+}
+
+function logGfColors() {
+    const lines = Object.keys(GF_DEFAULTS)
+        .map((k) => `    ${k.replace('gf_', '')}: '${gfColors[k] ?? GF_DEFAULTS[k]}',`);
+    const text = 'const GF = {\n' + lines.join('\n') + '\n};';
+    console.log(text);
+    navigator.clipboard?.writeText(text).catch(() => {});
+}
 
 const SHIELD_SVG =
     '<svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.2 7.9-8 9-4.8-1.1-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg>';
@@ -130,33 +216,42 @@ const SMILEY_SVG =
     buildDebugPanel();         // reads whatever state we ended up with
 
     await loadModels();
+    computeModelCenter();      // pivot for the table rotation (and the 360° camera target)
+    assignNetMaterials();
     renderLayerPanel();        // fill the "Layers" section of the debug panel
     fitShadowCameras();
-addGroundPlane();
+//addGroundPlane();
 
     indexParts();
     buildHotspots();
+    snapHazardMarkers();
 
     flow = new StepFlow(CONFIG.steps, {startId: CONFIG.startStep, onChange: onStepChange});
     flow.validate({parts: CONFIG.parts, hotspots: CONFIG.hotspots})
         .forEach((p) => console.warn(`[steps] ${p}`));
 
     $('loading-overlay').style.display = 'none';
-    flow.start();
 
+flow.start();
+initIdleTimer();
     renderer.setAnimationLoop(animate);
     initServerSentEvents();
 })();
 
+    function tuneShadow(light, normalBias, bias = -0.001) {
+    light.shadow.bias = bias;
+    light.shadow.normalBias = normalBias;
+}
+
 function initRenderer() {
     scene = new THREE.Scene();
-const BG_COLOR = 0xe4eaec;                       // match the lit colour of the floor
-scene.background = new THREE.Color(BG_COLOR);
-scene.fog = new THREE.Fog(BG_COLOR, 30, 300);    // fades the plane's far edge into the background
+                    // soft sky blue
+    scene.background = new THREE.Color(BG_COLOR);
+    scene.fog = new THREE.Fog(BG_COLOR, 60, 400);    // fades the far ground into the sky
     modelRoot.scale.setScalar(MODEL_SCALE);
     scene.add(modelRoot);
 
-    camera = new THREE.PerspectiveCamera(45, 1, 0.1, 2000);
+    camera = new THREE.PerspectiveCamera(30, 1, 0.1, 2000);
     camera.position.set(-6, 4, 7);
     scene.add(camera);                               // required for the camera light
 
@@ -164,8 +259,8 @@ scene.fog = new THREE.Fog(BG_COLOR, 30, 300);    // fades the plane's far edge i
     renderer.setPixelRatio(window.devicePixelRatio);
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFShadowMap;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 0.9;
+    renderer.toneMapping = THREE.NeutralToneMapping ?? THREE.ACESFilmicToneMapping;   // neutral = truer colours
+    renderer.toneMappingExposure = 1.0;
     stageEl.prepend(renderer.domElement);
 
     controls = new OrbitControls(camera, renderer.domElement);
@@ -174,77 +269,114 @@ scene.fog = new THREE.Fog(BG_COLOR, 30, 300);    // fades the plane's far edge i
     controls.maxDistance = 1000;                     // large enough for the extended debug distance slider
     setControlsEnabled(false);
 
-    // ---- Lights (restored from the old version) ----------------------------
-    scene.add(new THREE.AmbientLight(0xffffff, 1.325));
+    // ---- Lights: two suns + a fill, all casting shadows, plus a soft sky bounce ----
+    scene.add(new THREE.HemisphereLight(0xdde8f5, 0x8c8780, 0.45));   // sky / ground bounce (was 0.9: less shadowless light)
 
-    const shadowSize = 4 * MODEL_SCALE;              // tight fit; raise to 8 if shadows clip
-    const shadowCam = {
-        left: -shadowSize, right: shadowSize,
-        top: shadowSize, bottom: -shadowSize,
-        near: 0.5, far: 40 * MODEL_SCALE,
-    };
-
-    // Key light
-    keyLight = new THREE.DirectionalLight(0xffffff, 4);
-    keyLight.position.set(5.5, 6.5, -3).multiplyScalar(MODEL_SCALE);
+    // Sun 1 (key): lower (~33° instead of ~45°) so the openings get real shadows.
+    // Position = direction only; fitShadowCameras() sets distance + target.
+    keyLight = new THREE.DirectionalLight(0xfff2e0, 3.0);
+    keyLight.position.set(6, 5, 5);
     keyLight.castShadow = true;
     keyLight.shadow.mapSize.set(4096, 4096);
-    Object.assign(keyLight.shadow.camera, shadowCam);
-    keyLight.shadow.bias = -0.0005;
-    keyLight.shadow.normalBias = 0.02 * MODEL_SCALE;
-    scene.add(keyLight);
+    keyLight.shadow.bias = -0.0003;
+    keyLight.shadow.normalBias = 0.015;              // was 0.06: lets shadows reach into narrow openings
+    keyLight.shadow.radius = 2;
+    scene.add(keyLight, keyLight.target);
 
-    // Fill light (strong, +x side, casts shadows)
-    fillLight = new THREE.DirectionalLight(0xd6d6d6, 6.5);
-    fillLight.position.set(4.8, 3, 7.7).multiplyScalar(MODEL_SCALE);
+    // Fill: casts a (softer) shadow too, from the shaded side
+    fillLight = new THREE.DirectionalLight(0xc9d6e8, 0.35);
+    fillLight.position.set(-6, 3, -5);
     fillLight.castShadow = true;
-    fillLight.shadow.mapSize.set(4096, 4096);
-    Object.assign(fillLight.shadow.camera, shadowCam);
-    fillLight.shadow.bias = -0.0005;
-    fillLight.shadow.normalBias = 0.02 * MODEL_SCALE;
-    scene.add(fillLight);
+    fillLight.shadow.mapSize.set(2048, 2048);        // half the key resolution: cheaper, fill shadows are soft anyway
+    fillLight.shadow.bias = -0.0003;
+    fillLight.shadow.normalBias = 0.015;
+    fillLight.shadow.radius = 3;
+    scene.add(fillLight, fillLight.target);          // target must be in the scene to take effect
 
-    // Dim cool rim light from the opposite side
-    const coolFill = new THREE.DirectionalLight(0x3a5a8f, 0.3);
-    coolFill.position.set(-6, 3, 5).multiplyScalar(MODEL_SCALE);
-    scene.add(coolFill);
+    // Sun 2: from the other side and lower, so its shadows cross the first sun's.
+    sun2Light = new THREE.DirectionalLight(0xffe8cc, 1.8);
+    sun2Light.position.set(-7, 6, 2);
+    sun2Light.castShadow = true;
+    sun2Light.shadow.mapSize.set(4096, 4096);
+    sun2Light.shadow.bias = -0.0003;
+    sun2Light.shadow.normalBias = 0.015;
+    sun2Light.shadow.radius = 2;
+    scene.add(sun2Light, sun2Light.target);
 
-    // Camera light (follows the view; no shadows)
-    const cameraLight = new THREE.SpotLight(0xffffff, 8, 0, Math.PI / 4, 0.4, 1.5);
-    cameraLight.position.set(0, 0, 0.2);
-    cameraLight.castShadow = false;
-    const cameraLightTarget = new THREE.Object3D();
-    cameraLightTarget.position.set(0, 0, -1);
-    camera.add(cameraLight, cameraLightTarget);
-    cameraLight.target = cameraLightTarget;
+
+tuneShadow(keyLight, 0.08);
+tuneShadow(sun2Light, 0.08);
+tuneShadow(fillLight, 0.15);        // 2048 map + low angle
+    fillLight.position.set(-6, 6, -5);     // was y = 3
+sun2Light.position.set(-7, 9, 2);      // was y = 6
 
     // Keep the canvas matched to the grey stage (not the whole window).
     new ResizeObserver(resize).observe(stageEl);
     resize();
 }
 
+
+// Centre of the whole model in modelRoot's local space (measured unrotated).
+// The table rotation pivots around it instead of around the scene origin.
+const modelCenter = new THREE.Vector3();
+
+function computeModelCenter() {
+    const savedRot = modelRoot.rotation.y;
+    const savedPos = modelRoot.position.clone();
+    modelRoot.rotation.y = 0;
+    modelRoot.position.set(0, 0, 0);
+    modelRoot.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(modelRoot);
+    box.getCenter(modelCenter);
+    floorY = box.min.y;                  // ← new: floor of the whole model
+    modelRoot.rotation.y = savedRot;
+    modelRoot.position.copy(savedPos);
+    applyRotationPivot();
+}
+
+// Yaw about the vertical axis through modelCenter: R·(p − c) + c = R·p + (c − R·c).
+// Local positions (hotspots etc.) stay valid because only modelRoot's transform changes.
+function applyRotationPivot() {
+    const th = modelRoot.rotation.y;
+    const cos = Math.cos(th), sin = Math.sin(th);
+    modelRoot.position.set(
+        modelCenter.x - (cos * modelCenter.x + sin * modelCenter.z),
+        0,
+        modelCenter.z - (-sin * modelCenter.x + cos * modelCenter.z),
+    );
+}
+
 function fitShadowCameras() {
     modelRoot.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(modelRoot);
-    // radius around the origin, so it still covers the model while it rotates
-    const R = new THREE.Vector3(
-        Math.max(Math.abs(box.min.x), Math.abs(box.max.x)),
-        Math.max(Math.abs(box.min.y), Math.abs(box.max.y)),
-        Math.max(Math.abs(box.min.z), Math.abs(box.max.z)),
-    ).length();
+    const c = box.getCenter(new THREE.Vector3());
+    const R = box.getSize(new THREE.Vector3()).length() / 2;   // sphere around the model: covers every table rotation
 
-    [keyLight, fillLight].forEach((l) => {
-        l.position.setLength(Math.max(l.position.length(), R * 1.5)); // keep light outside the model
-        const d = l.position.length();
-        Object.assign(l.shadow.camera, {
+    // All lights: placed at distance 2R from the model centre, aiming at it,
+    // with a shadow frustum that covers the whole model sphere.
+    [keyLight, fillLight, sun2Light].forEach((light) => {
+        const dir = light.position.clone().normalize();
+        light.position.copy(c).addScaledVector(dir, R * 2);
+        light.target.position.copy(c);
+        light.target.updateMatrixWorld();
+
+        const d = light.position.distanceTo(c);
+        Object.assign(light.shadow.camera, {
             left: -R, right: R, top: R, bottom: -R,
-            near: Math.max(d - R, R * 0.01),
-            far: d + R,
+            near: Math.max(d - R, 0.1), far: d + R,
         });
-        l.shadow.camera.updateProjectionMatrix();
+        light.shadow.camera.updateProjectionMatrix();
     });
+
+    // "Reset to defaults" in the debug panel must restore these fitted positions
+    if (DEFAULTS) {
+        DEFAULTS.key.position = keyLight.position.toArray();
+        DEFAULTS.fill.position = fillLight.position.toArray();
+        DEFAULTS.sun2.position = sun2Light.position.toArray();
+    }
     refreshDebugRows();
 }
+
 
 function resize() {
     const w = Math.max(1, stageEl.clientWidth);
@@ -325,6 +457,10 @@ async function loadModels() {
                 mats.forEach((m) => {
                     if (!m) return;
                     m.side = THREE.DoubleSide;
+                    if (m.isMeshStandardMaterial && !m.transparent) {
+    m.metalness = Math.min(m.metalness ?? 0, 0.05);
+    m.roughness = Math.max(m.roughness ?? 1, 0.8);
+}
                     if (!materialBaseline.has(m)) {
                         materialBaseline.set(m, {
                             transparent: !!m.transparent,
@@ -353,6 +489,7 @@ async function loadModels() {
 // ----------------------------------------------------------------------------
 function registerLayers(root, modelId) {
     const layers = root.userData.layers ?? [];
+    modelLayers.set(modelId, layers);
 
     console.log(
         `[layers] ${modelId}:`,
@@ -361,9 +498,18 @@ function registerLayers(root, modelId) {
         root.children[0]?.userData?.attributes
     );
 
+    // Objects on the "Punkte ..." layers only mark positions for the hotspots:
+    // they stay invisible (the hotspot markers themselves are HTML overlays).
+    const isPunkteLayer = (name) => /^punkte/i.test(name ?? '');
+
     root.traverse((node) => {
 
-        if (!node.isMesh) return;
+        // Rhino points load as THREE.Points (not meshes) – hide them here.
+        if (!node.isMesh) {
+            const li = node.userData?.attributes?.layerIndex;
+            if (li !== undefined && isPunkteLayer(layers[li]?.name)) node.visible = false;
+            return;
+        }
 
         let n = node;
         let idx;
@@ -392,6 +538,12 @@ function registerLayers(root, modelId) {
 
         const info = layerInfo.get(key);
 
+        // "Punkte" layers: hidden by default (toggle in the debug panel's Layers list).
+        if (isPunkteLayer(info.label)) {
+            hiddenLayers.add(key);
+            node.visible = false;
+        }
+
         info.meshes.add(node);
 
         // ----------------------------------------------------
@@ -416,7 +568,17 @@ function registerLayers(root, modelId) {
         }
 
         // ----------------------------------------------------
-        // Wall opening edges -> always red
+        // Ground layer -> grey
+        // ----------------------------------------------------
+        if (info.label && /grundfl.{1,3}che/i.test(info.label)) {
+            node.material = Array.isArray(node.material)
+                ? node.material.map((m) => { const c = m.clone(); c.color.set(GROUND_COLOR); return c; })
+                : (() => { const c = node.material.clone(); c.color.set(GROUND_COLOR); return c; })();
+             node.castShadow = false;
+        }
+
+        // ----------------------------------------------------
+        // Wall opening edges -> always blue
         // ----------------------------------------------------
         if (
             info.label &&
@@ -431,14 +593,14 @@ function registerLayers(root, modelId) {
 
                 node.material = node.material.map((m) => {
                     const clone = m.clone();
-                    clone.color.set('#e53935');
+                    clone.color.set('#1e88e5');   // was '#e53935'
                     return clone;
                 });
 
             } else if (node.material) {
 
                 node.material = node.material.clone();
-                node.material.color.set('#e53935');
+                node.material.color.set('#1e88e5');   // was '#e53935'
             }
 
             console.log(
@@ -526,6 +688,15 @@ function renderLayerPanel() {
 }
 
 
+// Nearest non-empty name at or above a node (what the debug label shows as "node:")
+function ownName(node) {
+    for (let n = node; n && n !== modelRoot; n = n.parent) {
+        const nm = n.name || n.userData?.attributes?.name;
+        if (nm) return nm;
+    }
+    return '';
+}
+
 
 // A parts pattern can be a string or an object:
 //   'model:<id>'     → the whole model file (matches by userData.modelId)
@@ -535,6 +706,7 @@ function renderLayerPanel() {
 //   any other string → treated as a regular expression (as before)
 function compilePattern(p) {
     if (p && typeof p === 'object') {
+                if (typeof p.mesh === 'string') return {mesh: new RegExp(p.mesh, 'i')};
         if (typeof p.layer === 'string') return {layer: new RegExp(p.layer, 'i')};
         if (typeof p.re === 'string') return {re: new RegExp(p.re, 'i')};
         if (typeof p.contains === 'string') return {contains: p.contains.toLowerCase()};
@@ -549,6 +721,11 @@ function patternHit(p, node) {
         node.name ||
         node.userData?.attributes?.name ||
         '';
+
+        if (p.mesh) {                        // meshes only, matched on their own name
+        if (!node.isMesh) return false;
+        return p.mesh.test(ownName(node));
+    }
 
     if (p.layer) {                       // Rhino layer name – meshes only (avoids parent/child nesting)
         if (!node.isMesh) return false;
@@ -593,30 +770,62 @@ function indexParts() {
     });
 }
 
+
 let safetyNetMaterial = null;
+// Texture repeats per net orientation. Lower number = coarser net.
+const NET_REPEAT = {horizontal: 8, vertical: 2};
+const safetyNetMaterials = {};
 
-function getSafetyNetMaterial() {
-
-    if (safetyNetMaterial) return safetyNetMaterial;
+function getSafetyNetMaterial(kind = 'horizontal') {
+    if (safetyNetMaterials[kind]) return safetyNetMaterials[kind];
 
     const tex = new THREE.TextureLoader().load(
-        'static/img/construction_net.png'
+        'static/BGBAU/images/textures/construction_net.png'
     );
 
-    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
     tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(NET_REPEAT[kind], NET_REPEAT[kind]);
     tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
 
-    safetyNetMaterial = new THREE.MeshStandardMaterial({
+    const mat = new THREE.MeshStandardMaterial({
         map: tex,
-        transparent: true,
-        alphaTest: 0.5,
+        alphaMap: tex,            // green channel → alpha: black = 0, net lines = high
+        alphaTest: 0.05,          // pixels below this are discarded (cut-out, no sorting issues)
+        transparent: false,       // keep false: avoids transparency sorting artifacts
         side: THREE.DoubleSide,
+        color: new THREE.Color(SAFETY_GREEN),
         roughness: 0.9,
+        metalness: 0.0,
     });
 
-    return safetyNetMaterial;
+    safetyNetMaterials[kind] = mat;
+    return mat;
 }
+
+// Vertical nets get the coarser material. Runs after loading, when the model is in its
+// final orientation (Y = up). A net is "vertical" if it is not flat in height.
+function assignNetMaterials() {
+    modelRoot.updateMatrixWorld(true);
+    const box = new THREE.Box3();
+    const size = new THREE.Vector3();
+
+    modelRoot.traverse((node) => {
+        if (!node.isMesh || !node.userData.isSafetyNet) return;
+        box.setFromObject(node, true).getSize(size);
+        const vertical = size.y > 0.25 * Math.max(size.x, size.z);
+        const kind = vertical ? 'vertical' : 'horizontal';
+
+        const mat = getSafetyNetMaterial(kind);
+        node.material = mat;
+        node.userData.netKind = kind;
+        if (!materialBaseline.has(mat)) {
+            materialBaseline.set(mat, {transparent: false, opacity: 1, depthWrite: true});
+        }
+    });
+}
+
 
 function applyVisibility(step) {
     const showAll = step.visible === undefined || step.visible === 'all';
@@ -662,10 +871,16 @@ function applyTransparency(step) {
     });
 }
 
-// Tint ------------------------------------------------------------------------
-// step.tint: { partName: '#rrggbb' }. Runs AFTER applyTransparency(), which has
-// already restored every part mesh to its authored material, so nothing needs
-// to be undone here. Shared materials are cloned once per colour (cached).
+// Parts a mesh "has" = the set the debug label shows: the nearest node at or above
+// it that is assigned to any part (same lookup as partNamesForNode).
+function descriptorParts(node) {
+    for (let n = node; n; n = n.parent) {
+        const groups = nodeGroups.get(n);
+        if (groups && groups.size) return groups;
+    }
+    return null;
+}
+
 function applyTint(step) {
     const spec = step.tint;
     if (!spec) return;
@@ -676,38 +891,47 @@ function applyTint(step) {
             console.warn(`[tint] unknown part "${key}" (no meshes matched)`);
             return;
         }
-        meshes.forEach((n) => setMeshTint(n, hex));
+        const isGf = key.startsWith('gf_');
+        meshes.forEach((n) => {
+            // Gefahrstoffe colours: only if the part is in the mesh's own descriptor,
+            // so a match on a parent group cannot override it
+            if (isGf && !descriptorParts(n)?.has(key)) return;
+            setMeshTint(n, gfColors[key] ?? hex);
+        });
     });
 }
 
+
+const tintClones = new WeakSet();            // materials created by tinting (shared via tintCache)
+
 function setMeshTint(node, hex) {
-
     if (!node.isMesh) return;
-
-    if (node.userData.isSafetyNet) {
-        return;
-    }
-
-    if (node.userData.isWallHazard) {
-        return;
-    }
+    if (node.userData.isSafetyNet) return;
+    if (node.userData.isWallHazard) return;
 
     const wasArray = Array.isArray(node.material);
     const mats = wasArray ? node.material : [node.material];
-    const origs = origMaterials.get(node) ?? mats;
+    if (!origMaterials.has(node)) origMaterials.set(node, mats.slice());
+    const origs = origMaterials.get(node);
 
-    const next = mats.map((m) => {
+    const next = mats.map((m, i) => {
         if (!m || !m.color) return m;
-        if (!origs.includes(m)) {                       // already a private clone → tint in place
+        const orig = origs[i] ?? m;
+
+        // Private clone from the transparency code (belongs to this mesh only): safe to edit
+        if (m !== orig && !tintClones.has(m)) {
             m.color.set(hex);
             m.needsUpdate = true;
             return m;
         }
-        let byHex = tintCache.get(m);
-        if (!byHex) tintCache.set(m, (byHex = new Map()));
+
+        // Otherwise: shared tint clone, derived from the ORIGINAL material, never edited afterwards
+        let byHex = tintCache.get(orig);
+        if (!byHex) tintCache.set(orig, (byHex = new Map()));
         if (!byHex.has(hex)) {
-            const c = m.clone();
+            const c = orig.clone();
             c.color.set(hex);
+            tintClones.add(c);
             byHex.set(hex, c);
         }
         return byHex.get(hex);
@@ -716,8 +940,10 @@ function setMeshTint(node, hex) {
 }
 
 
+
 function setMeshTransparency(node, opacity) {
     if (!node.isMesh) return;
+    node.castShadow = !(opacity != null && opacity < 1);
     const mats = Array.isArray(node.material) ? node.material : [node.material];
 
     // Remember the node's authored materials so we can restore / re-clone later.
@@ -781,7 +1007,7 @@ function setMeshTransparency(node, opacity) {
 // Steps
 // ----------------------------------------------------------------------------
 function onStepChange(step) {
-    if (freeMode) setFreeMode(false);
+    // Step changes keep 360 mode active (no setFreeMode(false) here).
     closeHotspotOverlay();
     closeInfoBox();
 
@@ -794,6 +1020,7 @@ function onStepChange(step) {
     updateScreensaver(step);
     renderActions(step);
     setActiveHotspots(step.hotspots ?? []);
+    applyMarkerIcon(step);
     updateNav();
 }
 
@@ -816,26 +1043,18 @@ function renderActions(step) {
     list.forEach(([b, isSub]) => {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'step-btn' + (isSub ? ' step-btn-sub' : '');
+
+        // first main button = head, second = foot, subs = list in between
+        const role = isSub ? ' step-btn-sub' : (b === mains[0] ? ' step-btn-head' : ' step-btn-foot');
+        btn.className = 'step-btn' + role;
 
         // `active` comes from the step, so the selection is exclusive by construction.
-        const active = !!step.active && b.id === step.active;
+        // The first main button also counts as active while the category menu is open,
+        // because the six sub buttons belong to it.
+        let active = !!step.active && b.id === step.active;
+        if (!isSub && b === mains[0] && subs.length > 0) active = true;
         btn.classList.toggle('active', active);
         btn.setAttribute('aria-pressed', String(active));
-
-        if (!isSub) {
-            const icon = document.createElement('span');
-            icon.className = 'step-btn-icon';
-            if (b.icon) {
-                const img = document.createElement('img');
-                img.src = b.icon;
-                img.alt = '';
-                icon.appendChild(img);
-            } else {
-                icon.innerHTML = SHIELD_SVG;   // constant string, not user data
-            }
-            btn.appendChild(icon);
-        }
 
         const label = document.createElement('span');
         label.textContent = b.label;
@@ -849,6 +1068,7 @@ function renderActions(step) {
     });
 }
 
+
 function updateNav() {
     prevBtn.disabled = !flow.canBack();
     nextBtn.disabled = !flow.canForward();
@@ -857,13 +1077,81 @@ function updateNav() {
 // ----------------------------------------------------------------------------
 // Free camera
 // ----------------------------------------------------------------------------
+let normalView = null;               // {pos, target} of the normal mode, saved on entering 360°
+let camTween = null;                 // smooth return from 360° to the normal view
+const _freeDir = new THREE.Vector3();
+const _freeTmp = new THREE.Vector3();
+
 function setFreeMode(on) {
     if (freeMode === on) return;
     freeMode = on;
     setControlsEnabled(on);
+
+    if (on) {
+        // Save the normal-mode view. If a return tween is still running, its
+        // destination is the real normal view (the camera is only mid-flight).
+        if (camTween) {
+            normalView = {pos: camTween.toPos.clone(), target: camTween.toTarget.clone()};
+            camTween = null;
+            controls.enableDamping = true;
+        } else {
+            normalView = {pos: camera.position.clone(), target: controls.target.clone()};
+        }
+
+        // Orbit pivot: point on the current view ray as deep as the model centre,
+        // so the view does not jump.
+        camera.getWorldDirection(_freeDir);
+        let d = _freeTmp.copy(modelCenter).sub(camera.position).dot(_freeDir);
+        if (!(d > 0.01)) d = camera.position.distanceTo(controls.target);
+        controls.target.copy(camera.position).addScaledVector(_freeDir, d);
+        controls.enablePan = false;
+        // Reset: animate() will install the real floor constraint on the next frame,
+        // so the initial view is preserved as the user entered it.
+        controls.maxPolarAngle = Math.PI;
+        controls.update();
+    } else if (normalView) {
+        // Kill leftover damping inertia so it can't drag the camera during the return.
+        controls.enableDamping = false;
+        controls.update();
+
+        camTween = {
+            start: performance.now(),
+            ms: 600,
+            fromPos: camera.position.clone(),
+            fromTarget: controls.target.clone(),
+            toPos: normalView.pos,
+            toTarget: normalView.target,
+        };
+        normalView = null;
+    }
+
     freeBtn.classList.toggle('active', on);
     freeBtn.setAttribute('aria-pressed', String(on));
+    const fi = freeBtn.querySelector('img');
+    const ui = CONFIG.ui ?? {};
+    if (fi && ui.free) fi.src = on ? ui.free : (ui.freeOff ?? ui.free);
 }
+
+// OrbitControls keeps the camera on a sphere around controls.target.  The camera's
+// world Y is target.y + r·cos(φ).  Solve target.y + r·cos(φ) ≥ floorY for φ:
+//
+//     maxPolarAngle = acos( (floorY − target.y) / r )
+//
+// Because r changes with zoom, this has to be recomputed every frame — a constant
+// maxPolarAngle = π/2 would either forbid low-angle views (when the target is
+// above the floor) or still allow the camera to dip under (when it's at the floor).
+const _floorOffset = new THREE.Vector3();
+
+function keepCameraAboveFloor() {
+    _floorOffset.copy(camera.position).sub(controls.target);
+    const r = _floorOffset.length();
+    if (r < 1e-4) return;
+
+    const floorWorldY = floorY + FLOOR_OFFSET;          // ← the real floor
+    const c = (floorWorldY - controls.target.y) / r;
+    controls.maxPolarAngle = Math.acos(Math.max(-1, Math.min(1, c)));
+}
+
 
 function lerpAngle(current, target, t) {
     let d = (target - current) % (Math.PI * 2);
@@ -883,11 +1171,20 @@ function buildHotspots() {
         el.dataset.id = id;
         el.setAttribute('aria-label', def.title ?? id);
 
-        if (def.icon) {
+        const iconSrc = def.icon
+            ?? (def.kind === 'danger' ? CONFIG.ui?.alarm : null)
+            ?? (def.kind === 'info' ? CONFIG.ui?.infoDot : null);
+        if (def.marker === 'dot') {
+            el.classList.add('hotspot-dot');          // plain CSS circle, no icon
+        } else if (iconSrc) {
             const img = document.createElement('img');
-            img.src = def.icon;
+            img.src = iconSrc;
             img.alt = '';
             img.draggable = false;
+            // Alarm_Icon is red; other danger colours (blue layers) are hue-shifted.
+            if (!def.icon && def.kind === 'danger' && !isRedColor(def.color)) {
+                img.style.filter = 'hue-rotate(210deg)';
+            }
             el.appendChild(img);
         } else {
             el.innerHTML = hotspotSvg(def);   // constant/colour strings from steps.js
@@ -897,6 +1194,25 @@ function buildHotspots() {
         hotspotLayerEl.appendChild(el);
         hotspotItems.set(id, {def, el, local: new THREE.Vector3(...def.position)});
     });
+}
+
+// step.markerIcon: 'info' → the danger markers of this step show Infopunkt_Icon
+// (blue circle with "i") instead of the alarm triangle; a click opens the
+// info box of step.infoHotspot.
+function applyMarkerIcon(step) {
+    const ui = CONFIG.ui ?? {};
+    hotspotItems.forEach(({def, el}) => {
+        if (def.kind !== 'danger' || def.icon) return;
+        const img = el.querySelector('img');
+        if (!img) return;
+        const asInfo = step.markerIcon === 'info' && ui.infoDot;
+        img.src = asInfo ? ui.infoDot : (ui.alarm ?? img.src);
+        img.style.filter = (!asInfo && !isRedColor(def.color)) ? 'hue-rotate(210deg)' : '';
+    });
+}
+
+function isRedColor(c) {
+    return !c || String(c).toLowerCase() === '#e53935';
 }
 
 function setActiveHotspots(ids) {
@@ -972,13 +1288,18 @@ function addGroundPlane() {
     mat.polygonOffsetUnits = 2;
 
     // Ring: hole = disc outline, outer edge = far away
-    const inner = radius * 0.998;         // tiny overlap so no gap is visible at the seam
+    const inner = radius * 0.97;          // slides ~3 % under the disc, so the seam is covered by the disc
     const geo = new THREE.RingGeometry(inner, 4000 / MODEL_SCALE, 256, 1);
 
     groundPlane = new THREE.Mesh(geo, mat);
     groundPlane.rotation.x = -Math.PI / 2;
     groundPlane.position.copy(c);         // local to modelRoot, follows the table rotation
-    groundPlane.receiveShadow = true;
+    // Flush with the ground model: top face exactly at the disc's top, minus a hair so
+    // the overlap under the disc never z-fights (the polygon offset above does the rest).
+    groundPlane.position.y -= radius * 0.0015;
+    // No shadow reception: the shadow map only covers the model, so on the huge outer
+    // plane it produced blocky / dotted patches. The disc itself still gets shadows.
+    groundPlane.receiveShadow = false;
     groundPlane.name = 'ground-plane';
     modelRoot.add(groundPlane);
 }
@@ -1011,6 +1332,7 @@ function isOccluded(worldPos) {
 }
 
 function updateHotspots() {
+    console.log('camera start ', camera.position);
     if (activeHotspots.size === 0) return;
     const w = stageEl.clientWidth;
     const h = stageEl.clientHeight;
@@ -1019,11 +1341,30 @@ function updateHotspots() {
     const now = performance.now();
     const testOcclusion = HOTSPOT_OCCLUSION &&
         (occludersDirty || now - lastOcclusionTime >= OCCLUSION_INTERVAL_MS);
+    const immediateOcc = occludersDirty;
     if (testOcclusion) {
         if (occludersDirty) rebuildOccluders();
         camera.getWorldPosition(_occOrigin);
         lastOcclusionTime = now;
     }
+
+    // controls/view-offset moved the camera this frame: refresh its matrices, otherwise
+    // the markers project with last frame's camera and trail behind the model.
+    camera.updateMatrixWorld();
+    camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+
+    // step.nearestOnly: the engine decides which markers to hide, we only supply distances.
+    const distances = new Map();
+    if (currentStep?.nearestOnly) {
+        activeHotspots.forEach((id) => {
+            const it = hotspotItems.get(id);
+            if (!it) return;
+            _hw.copy(it.local).applyMatrix4(modelRoot.matrixWorld);
+            distances.set(id, _hw.distanceTo(camera.position));
+        });
+    }
+    const hiddenByNearest = flow.nearestFilter(distances);
+
 
     activeHotspots.forEach((id) => {
         const item = hotspotItems.get(id);
@@ -1032,19 +1373,32 @@ function updateHotspots() {
         _hw.copy(item.local).applyMatrix4(modelRoot.matrixWorld);
         _p.copy(_hw).project(camera);
 
-        if (_p.z > 1) {                       // behind the camera
+        if (_p.z > 1 || hiddenByNearest.has(id)) {   // behind the camera, or not the closest of its group
             item.el.style.display = 'none';
             return;
         }
         item.el.style.display = '';
-        item.el.style.left = `${(_p.x * 0.5 + 0.5) * w}px`;
-        item.el.style.top = `${(-_p.y * 0.5 + 0.5) * h}px`;
+        const sx = (_p.x * 0.5 + 0.5) * w;
+        const sy = (-_p.y * 0.5 + 0.5) * h;
+        // Position via the individual `translate` property, NOT `transform`: style.css
+        // uses `transform` for the enlarged .selected marker, which would otherwise
+        // replace this translation and send the marker flying to the corner.
+        item.el.style.translate = `calc(${sx.toFixed(2)}px - 50%) calc(${sy.toFixed(2)}px - 50%)`;
 
         if (testOcclusion) {
-            item.occluded = isOccluded(_hw);
+            // hysteresis: a change must show up twice in a row (edge cases flicker otherwise)
+            const o = isOccluded(_hw);
+            if (item.occluded === undefined || immediateOcc) {
+                item.occluded = o; item.occStreak = 0;
+            } else if (o === item.occluded) {
+                item.occStreak = 0;
+            } else if (++item.occStreak >= 2) {
+                item.occluded = o; item.occStreak = 0;
+            }
             item.el.classList.toggle('occluded', item.occluded);
         }
     });
+    console.log('camera end', camera.position);
 }
 
 // Overlay -------------------------------------------------------------------
@@ -1056,10 +1410,19 @@ function hotspotSvg(def) {
 }
 
 // danger  → goto another step (or nothing); info → left info box; legacy → popup
+// The marker whose info box is open is shown enlarged (.selected in style.css).
+function setSelectedMarker(id) {
+    hotspotItems.forEach((item, key) => item.el.classList.toggle('selected', key === id));
+}
+
 function onHotspotClick(id, def) {
-    if (def.kind === 'info') { openInfoBox(def); return; }
+    if (def.kind === 'info') { openInfoBox(def); setSelectedMarker(id); return; }
     if (def.goto) { flow.hotspotAction(id, CONFIG.hotspots); return; }
-    if (def.kind === 'danger') return;
+    if (def.kind === 'danger') {
+        const info = CONFIG.hotspots[def.infoId ?? currentStep?.infoHotspot];
+        if (currentStep?.markerIcon === 'info' && info) { openInfoBox(info); setSelectedMarker(id); }
+        return;
+    }
     openHotspotOverlay(def);
 }
 
@@ -1076,27 +1439,63 @@ function initInfoBox() {
 
 function openInfoBox(def) {
     infoBoxEl.replaceChildren();
+    const gf = Array.isArray(def.items);
+    infoBoxEl.classList.toggle('gf', gf);
+
+    const head = document.createElement('div');
+    head.className = 'info-box-head';
+    if (CONFIG.ui?.infoBar) head.style.backgroundImage = `url("${CONFIG.ui.infoBar}")`;
 
     const close = document.createElement('button');
     close.type = 'button';
     close.className = 'info-box-close';
-    close.textContent = '×';
+    close.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 4L20 20M20 4L4 20"/></svg>';
     close.setAttribute('aria-label', 'Schließen');
     close.addEventListener('click', closeInfoBox);
-    infoBoxEl.appendChild(close);
 
-    (def.sections ?? []).slice(0, 3).forEach((sec) => {
-        const wrap = document.createElement('section');
-        const h = document.createElement('h3');
-        h.textContent = sec.title ?? '';
-        const img = document.createElement('img');
-        img.src = sec.image ?? '';
-        img.alt = sec.title ?? '';
-        img.decoding = 'async';
-        img.draggable = false;
-        wrap.append(h, img);
-        infoBoxEl.appendChild(wrap);
-    });
+    const headTitle = document.createElement('span');
+    headTitle.className = 'info-box-title';
+    headTitle.textContent = gf ? (def.title ?? '') : 'Empfohlene Schutzmaßnahmen';
+    head.append(headTitle, close);
+    infoBoxEl.appendChild(head);
+
+    if (gf) {
+        const base = gfColors[def.part] ?? GF_DEFAULTS[def.part] ?? '#4fb3f5';
+
+        const sub = document.createElement('div');
+        sub.className = 'gf-sub';
+        sub.textContent = def.subtitle ?? '';
+        sub.style.backgroundImage = 'none';
+        sub.style.backgroundColor = base;
+        sub.style.color = textOn(base);
+        infoBoxEl.appendChild(sub);
+
+        def.items.forEach((text, i) => {
+            const row = document.createElement('div');
+            row.className = 'gf-row' + (i % 2 ? ' alt' : '');
+            const swatch = document.createElement('span');
+            swatch.className = 'gf-swatch';
+            swatch.style.background = lightenHex(base, i % 2 ? 0.55 : 0.35);
+            const label = document.createElement('span');
+            label.textContent = text;
+            row.append(swatch, label);
+            infoBoxEl.appendChild(row);
+        });
+    } else {
+        (def.sections ?? []).slice(0, 3).forEach((sec) => {
+            const wrap = document.createElement('section');
+            const h = document.createElement('h3');
+            h.textContent = sec.title ?? '';
+            if (CONFIG.ui?.infoSec) h.style.backgroundImage = `url("${CONFIG.ui.infoSec}")`;
+            const img = document.createElement('img');
+            img.src = sec.image ?? '';
+            img.alt = sec.title ?? '';
+            img.decoding = 'async';
+            img.draggable = false;
+            wrap.append(h, img);
+            infoBoxEl.appendChild(wrap);
+        });
+    }
 
     infoBoxEl.scrollTop = 0;
     infoBoxEl.classList.add('open');
@@ -1107,7 +1506,9 @@ function closeInfoBox() {
     if (!infoBoxEl) return;
     infoBoxEl.classList.remove('open');
     infoBoxOpen = false;
+    setSelectedMarker(null);
 }
+
 
 function initWebsiteOverlay() {
 
@@ -1126,7 +1527,6 @@ function initWebsiteOverlay() {
 
             <iframe
                 id="website-frame"
-                src="https://example.com"
                 loading="lazy">
             </iframe>
         </div>
@@ -1145,18 +1545,28 @@ function initWebsiteOverlay() {
             closeWebsiteOverlay();
         }
     });
+
+    // Input inside the iframe doesn't bubble to this page: forward it to the idle timer.
+    websiteFrameEl.addEventListener('load', () => {
+        try {
+            ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart'].forEach((ev) =>
+                websiteFrameEl.contentWindow.addEventListener(ev, markActivity, {passive: true}));
+        } catch (e) { /* cross-origin page: not possible, the timer runs as normal */ }
+    });
 }
 
-function openWebsiteOverlay(url = 'https://www.bgbau.de/themen/sicherheit-und-gesundheit/arbeitsschutz-organisieren/bim-safety-check') {
+function openWebsiteOverlay(url = WEBSITE_URL) {
 
     closeInfoBox();
 
-    if (websiteFrameEl.src !== url) {
-        websiteFrameEl.src = url;
+    // compare the attribute, not .src (which is always the resolved absolute URL)
+    if (websiteFrameEl.getAttribute('src') !== url) {
+        websiteFrameEl.setAttribute('src', url);
     }
 
     websiteOverlayEl.style.display = 'flex';
 }
+
 
 function closeWebsiteOverlay() {
     if (!websiteOverlayEl) return;
@@ -1167,10 +1577,7 @@ function closeWebsiteOverlay() {
 // Moves the rendered scene to the right by half the box width, smoothly.
 function applyViewShift(dt) {
     const w = stageEl.clientWidth, h = stageEl.clientHeight;
-    const target = infoBoxOpen && infoBoxEl
-        ? Math.min(infoBoxEl.offsetWidth, w * 0.6) / 2
-        : 0;
-
+    const target = 0
     viewShift += (target - viewShift) * (1 - Math.exp(-8 * dt));
     if (Math.abs(target - viewShift) < 0.3) viewShift = target;
 
@@ -1223,23 +1630,9 @@ function injectStyles() {
         #screensaver.visible { opacity: 1; pointer-events: auto; }
         #screensaver img { width: 100%; height: 100%; object-fit: cover; display: block; user-select: none; }
 
-        #info-box { position: absolute; left: 0; top: 0; bottom: 0; z-index: 30; box-sizing: border-box;
-            padding: 16px 16px 20px; overflow-y: auto; color: #fff; background: rgba(28, 32, 38, .95);
-            box-shadow: 4px 0 18px rgba(0, 0, 0, .35);
-            transform: translateX(-104%); transition: transform .35s ease; }
-        #info-box.open { transform: none; }
-        #info-box section { margin: 0 0 18px; }
-        #info-box h3 { margin: 0 0 8px; font-size: 1rem; font-weight: 600; letter-spacing: .03em; color: #00d8f0; }
-        #info-box img { display: block; width: 100%; border-radius: 4px; background: #222; }
-        .info-box-close { position: sticky; top: 0; float: right; z-index: 1; width: 32px; height: 32px;
-            border: 0; border-radius: 50%; background: rgba(255, 255, 255, .15); color: #fff;
-            font-size: 22px; line-height: 1; cursor: pointer; }
-
-        #step-actions.has-sub { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
-        .step-btn-sub { font-size: .8em; padding-block: .45em; margin-left: 1.5em; opacity: .85; }
-        .step-btn.active { opacity: 1; outline: 3px solid #fff; outline-offset: 2px; }
-
         .hotspot-btn.occluded { opacity: 0 !important; pointer-events: none !important; }
+
+        .hotspot-btn.selected { transform: none !important; scale: 1.4; }
     `;
     document.head.appendChild(st);
 }
@@ -1284,12 +1677,32 @@ function closeHotspotOverlay() {
 // ----------------------------------------------------------------------------
 // UI wiring
 // ----------------------------------------------------------------------------
+// Replace the placeholder logo and the footer buttons with the BG BAU images.
+function setBtnImage(btn, src, extraClass) {
+    if (!btn || !src) return;
+    const img = new Image();
+    img.src = src;
+    img.alt = '';
+    img.draggable = false;
+    btn.replaceChildren(img);
+    btn.classList.add(extraClass);
+}
+
+function applyUiImages() {
+    const ui = CONFIG.ui ?? {};
+    setBtnImage($('logo-placeholder'), ui.logo, 'has-logo');
+    setBtnImage(prevBtn, ui.prev, 'has-img');
+    setBtnImage(nextBtn, ui.next, 'has-img');
+    setBtnImage(freeBtn, ui.freeOff ?? ui.free, 'has-img');
+}
+
 function initUI() {
     renderer.domElement.addEventListener('click', onCanvasClick);          // click-to-measure
     renderer.domElement.addEventListener('contextmenu', onCanvasRightClick); // right-click → copy position
     renderer.domElement.addEventListener('pointerdown', (e) => {           // remember press point
         downX = e.clientX; downY = e.clientY;
     });
+    applyUiImages();
     $('logo-placeholder').addEventListener('click', () => flow.reset(CONFIG.logoStep));   // back to step 0 (or logoStep)
     prevBtn.addEventListener('click', () => flow.back());
     nextBtn.addEventListener('click', () => flow.next());
@@ -1298,11 +1711,37 @@ function initUI() {
     websiteBtnEl = document.createElement('button');
     websiteBtnEl.type = 'button';
     websiteBtnEl.id = 'btn-web';
-    websiteBtnEl.className = freeBtn.className;
-    websiteBtnEl.textContent = 'Website';
+    websiteBtnEl.className = 'bar-btn';
+    setBtnImage(websiteBtnEl, CONFIG.ui?.info ?? CONFIG.ui?.bsc, 'has-img');   // INFO_Icon instead of the text
+    websiteBtnEl.setAttribute('aria-label', 'Website');
     freeBtn.parentNode.insertBefore(websiteBtnEl, freeBtn.nextSibling);
     websiteBtnEl.addEventListener('click', () => {
-        openWebsiteOverlay('https://example.com');
+        openWebsiteOverlay(WEBSITE_URL);
+    });
+
+    const clickDummyBtn = document.createElement('button');
+    clickDummyBtn.type = 'button';
+    clickDummyBtn.id = 'btn-clickdummy';
+    clickDummyBtn.className = 'bar-btn';
+
+    setBtnImage(
+        clickDummyBtn,
+        'static/BGBAU/images/ui/BSC_Icon.png', // your icon
+        'has-img'
+    );
+
+    clickDummyBtn.setAttribute(
+        'aria-label',
+        'Click Dummy'
+    );
+
+    websiteBtnEl.parentNode.insertBefore(
+        clickDummyBtn,
+        websiteBtnEl.nextSibling
+    );
+
+    clickDummyBtn.addEventListener('click', () => {
+        openWebsiteOverlay('/clickdummy');
     });
 
     $('hotspot-overlay-close').addEventListener('click', closeHotspotOverlay);
@@ -1311,7 +1750,15 @@ function initUI() {
     // Brand text at the right end of the bar
     const brandEl = $('brand');
     if (CONFIG.brandText) {
-        brandEl.innerHTML = SHIELD_SVG;
+        if (CONFIG.ui?.bsc) {
+            const bi = new Image();
+            bi.src = CONFIG.ui.bsc;
+            bi.alt = '';
+            bi.draggable = false;
+            brandEl.appendChild(bi);
+        } else {
+            brandEl.innerHTML = SHIELD_SVG;
+        }
         const span = document.createElement('span');
         span.textContent = CONFIG.brandText;
         brandEl.appendChild(span);
@@ -1399,6 +1846,19 @@ function getState() {
             position: fillLight.position.toArray(),
             color: '#' + fillLight.color.getHexString(),
         },
+        sun2: {
+            intensity: sun2Light.intensity,
+            position: sun2Light.position.toArray(),
+            color: '#' + sun2Light.color.getHexString(),
+        },
+        shadows: {
+            type: shadowTypeName(renderer.shadowMap.type),
+            keyIntensity:  keyLight.shadow.intensity  ?? 1,
+            fillIntensity: fillLight.shadow.intensity ?? 1,
+            keyRadius:     keyLight.shadow.radius,
+            fillRadius:    fillLight.shadow.radius,
+        },
+        gf: {...gfColors},
     };
 }
 
@@ -1424,6 +1884,23 @@ function applyState(state) {
         if (typeof state.fill.intensity === 'number') fillLight.intensity = state.fill.intensity;
         if (Array.isArray(state.fill.position)) fillLight.position.fromArray(state.fill.position);
         if (state.fill.color) fillLight.color.set(state.fill.color);
+    }
+    if (state.sun2) {
+        if (typeof state.sun2.intensity === 'number') sun2Light.intensity = state.sun2.intensity;
+        if (Array.isArray(state.sun2.position)) sun2Light.position.fromArray(state.sun2.position);
+        if (state.sun2.color) sun2Light.color.set(state.sun2.color);
+    }
+    if (state.shadows) {
+        if (state.shadows.type)                              applyShadowType(state.shadows.type);
+        if (typeof state.shadows.keyIntensity  === 'number') applyShadowIntensity(keyLight,  state.shadows.keyIntensity);
+        if (typeof state.shadows.fillIntensity === 'number') applyShadowIntensity(fillLight, state.shadows.fillIntensity);
+        if (typeof state.shadows.keyRadius     === 'number') keyLight.shadow.radius  = state.shadows.keyRadius;
+        if (typeof state.shadows.fillRadius    === 'number') fillLight.shadow.radius = state.shadows.fillRadius;
+    }
+    if (state.gf) {
+        Object.keys(gfColors).forEach((k) => delete gfColors[k]);
+        Object.assign(gfColors, state.gf);
+        reapplyTint();
     }
     refreshDebugRows();
 }
@@ -1455,7 +1932,77 @@ function clearSavedState() {
     try { localStorage.removeItem(DEBUG_STORAGE_KEY); } catch (e) { /* ignore */ }
 }
 
+// ---- Debug: light direction arrows ----------------------------------------
+// Arrow runs from the light's position to its target; the sphere marks the light.
+// Colour follows the light's current colour.
+function ensureLightViz() {
+    if (lightVizItems.length) return;
+
+    [keyLight, fillLight, sun2Light].forEach((light) => {
+        const arrow = new THREE.ArrowHelper(
+            new THREE.Vector3(0, -1, 0), new THREE.Vector3(), 1, light.color.getHex());
+        [arrow.line.material, arrow.cone.material].forEach((m) => {
+            m.depthTest = false;             // visible even behind the model
+            m.transparent = true;
+        });
+        arrow.renderOrder = 1000;
+        arrow.line.renderOrder = 1000;
+        arrow.cone.renderOrder = 1000;
+
+        const dot = new THREE.Mesh(
+            new THREE.SphereGeometry(1, 16, 12),
+            new THREE.MeshBasicMaterial({color: light.color.getHex(), depthTest: false, transparent: true}),
+        );
+        dot.renderOrder = 1000;
+
+        [arrow, dot].forEach((o) => { o.raycast = () => {}; });
+        lightViz.add(arrow, dot);
+        lightVizItems.push({light, arrow, dot});
+    });
+
+    scene.add(lightViz);
+}
+
+const _lvDir = new THREE.Vector3();
+
+function updateLightViz() {
+    if (!lightVizItems.length) return;
+    lightViz.visible = debugOpen;
+    if (!debugOpen) return;
+
+    lightVizItems.forEach(({light, arrow, dot}) => {
+        _lvDir.copy(light.target.position).sub(light.position);
+        const len = _lvDir.length();
+        if (len < 1e-4) return;
+        _lvDir.divideScalar(len);
+
+        arrow.position.copy(light.position);
+        arrow.setDirection(_lvDir);
+        arrow.setLength(len, len * 0.04, len * 0.01);   // thin head
+        arrow.setColor(light.color);                    // follows the colour picker
+
+        dot.material.color.copy(light.color);
+        dot.position.copy(light.position);
+        dot.scale.setScalar(len * 0.012);               // smaller marker
+    });
+}
+
 // ---- Panel construction --------------------------------------------------
+
+function checkboxRow(label, getValue, onChange) {
+    const row = document.createElement('label');
+    row.style.cssText = 'display:flex; align-items:center; gap:6px; margin:4px 0; cursor:pointer;';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = getValue();
+    cb.addEventListener('change', () => onChange(cb.checked));
+    const t = document.createElement('span');
+    t.textContent = label;
+    t.style.color = '#aaa';
+    row.append(cb, t);
+    return row;
+}
+
 
 function buildDebugPanel() {
     debugPanel = document.createElement('div');
@@ -1482,7 +2029,7 @@ function buildDebugPanel() {
     debugPanel.appendChild(section('Camera'));
     // 'Height' moves the camera (and its look-at target) up/down without
     // changing angle or distance. Azimuth stays fixed at its saved value.
-    debugPanel.appendChild(slider('Height', -500, 500, 0.1,
+    debugPanel.appendChild(slider('Height', 3, 25, 0.1,
         () => camera.position.y,
         (v) => {
             const el = THREE.MathUtils.degToRad(debugCam.elevation);
@@ -1492,7 +2039,7 @@ function buildDebugPanel() {
     debugPanel.appendChild(slider('Angle °', -89, 89, 1,
         () => debugCam.elevation,
         (v) => { debugCam.elevation = v; applyCameraFromSpherical(); refreshDebugRows(); }));
-    debugPanel.appendChild(slider('Distance', 0.1, 1000, 0.1,
+    debugPanel.appendChild(slider('Distance', 3, 25, 0.1,
         () => debugCam.distance,
         (v) => { debugCam.distance = v; applyCameraFromSpherical(); refreshDebugRows(); }));
     debugPanel.appendChild(slider('Move speed', 0.05, 100, 0.05,
@@ -1532,6 +2079,59 @@ function buildDebugPanel() {
         () => '#' + fillLight.color.getHexString(),
         (hex) => { fillLight.color.set(hex); }));
 
+    // ---- Sun 2 ----
+    debugPanel.appendChild(section('Sun 2'));
+    debugPanel.appendChild(slider('Intensity', 0, 10, 0.05,
+        () => sun2Light.intensity, (v) => { sun2Light.intensity = v; }));
+    debugPanel.appendChild(slider('X', -20, 20, 0.1,
+        () => sun2Light.position.x, (v) => { sun2Light.position.x = v; }));
+    debugPanel.appendChild(slider('Y', -20, 20, 0.1,
+        () => sun2Light.position.y, (v) => { sun2Light.position.y = v; }));
+    debugPanel.appendChild(slider('Z', -20, 20, 0.1,
+        () => sun2Light.position.z, (v) => { sun2Light.position.z = v; }));
+    debugPanel.appendChild(colorRow('Color',
+        () => '#' + sun2Light.color.getHexString(),
+        (hex) => { sun2Light.color.set(hex); }));
+
+    // ---- Shadows ----
+    debugPanel.appendChild(section('Shadows'));
+    debugPanel.appendChild(selectRow(
+        'Type',
+        Object.keys(SHADOW_TYPES),
+        () => shadowTypeName(renderer.shadowMap.type),
+        (name) => applyShadowType(name),
+    ));
+    debugPanel.appendChild(slider('Key shadow', 0, 1, 0.01,
+        () => keyLight.shadow.intensity ?? 1,
+        (v) => applyShadowIntensity(keyLight, v)));
+    debugPanel.appendChild(slider('Fill shadow', 0, 1, 0.01,
+        () => fillLight.shadow.intensity ?? 1,
+        (v) => applyShadowIntensity(fillLight, v)));
+    debugPanel.appendChild(slider('Sun2 shadow', 0, 1, 0.01,
+        () => sun2Light.shadow.intensity ?? 1,
+        (v) => applyShadowIntensity(sun2Light, v)));
+    debugPanel.appendChild(slider('Key blur', 0, 32, 1,
+        () => keyLight.shadow.radius,
+        (v) => { keyLight.shadow.radius = v; keyLight.shadow.needsUpdate = true; }));
+    debugPanel.appendChild(slider('Fill blur', 0, 32, 1,
+        () => fillLight.shadow.radius,
+        (v) => { fillLight.shadow.radius = v; fillLight.shadow.needsUpdate = true; }));
+    debugPanel.appendChild(slider('Sun2 blur', 0, 32, 1,
+        () => sun2Light.shadow.radius,
+        (v) => { sun2Light.shadow.radius = v; sun2Light.shadow.needsUpdate = true; }));
+
+    // ---- Gefahrstoffe colours ----
+    debugPanel.appendChild(section('Gefahrstoffe colours'));
+    Object.keys(GF_DEFAULTS).forEach((key) => {
+        debugPanel.appendChild(colorRow(
+            key.replace('gf_', ''),
+            () => gfColors[key] ?? GF_DEFAULTS[key],
+            (hex) => { gfColors[key] = hex; reapplyTint(); }));
+    });
+    debugPanel.appendChild(buttonRow([
+        {label: 'Log GF colours', onClick: logGfColors},
+    ]));
+
     // ---- Rhino layers (filled by renderLayerPanel() after the models load) ----
     layerSectionEl = document.createElement('div');
     debugPanel.appendChild(layerSectionEl);
@@ -1544,6 +2144,9 @@ function buildDebugPanel() {
     debugPanel.appendChild(buttonRow([
         {label: 'Print all bodies to console', onClick: logAllBodies},
         {label: 'Layer middles', onClick: logLayerPositions},
+    ]));
+    debugPanel.appendChild(buttonRow([
+        {label: 'Print "Punkte" layers', onClick: logPointLayerPositions},
     ]));
 
     document.body.appendChild(debugPanel);
@@ -1594,6 +2197,33 @@ function slider(label, min, max, step, getValue, onChange) {
     });
 
     debugRows.push({input, val, getValue});
+    return row;
+}
+
+function selectRow(label, options, getValue, onChange) {
+    const row = document.createElement('div');
+    row.style.cssText = 'display: flex; align-items: center; gap: 6px; margin: 3px 0;';
+
+    const lbl = document.createElement('span');
+    lbl.textContent = label;
+    lbl.style.cssText = 'flex: 0 0 72px; color: #aaa;';
+    row.appendChild(lbl);
+
+    const sel = document.createElement('select');
+    sel.style.cssText =
+        'flex: 1; min-width: 0; background: #222; color: #eee; ' +
+        'border: 1px solid #555; border-radius: 3px; padding: 2px; font: inherit;';
+    options.forEach((opt) => {
+        const o = document.createElement('option');
+        o.value = opt;
+        o.textContent = opt;
+        sel.appendChild(o);
+    });
+    sel.value = getValue();
+    sel.addEventListener('change', () => { onChange(sel.value); scheduleSave(); });
+    row.appendChild(sel);
+
+    debugRows.push({ input: sel, val: null, getValue, isSelect: true });
     return row;
 }
 
@@ -1668,6 +2298,8 @@ function toggleDebugPanel(force) {
 
     // The model position/rotation overlay + click-to-measure live under D mode.
     infoVisible = open;
+    if (open) ensureLightViz();
+    lightViz.visible = open;
     ensureInfoOverlay().style.display = open ? 'block' : 'none';
     if (!open) {
         hideClickMarker();
@@ -1683,12 +2315,13 @@ function toggleDebugPanel(force) {
 }
 
 function refreshDebugRows() {
-    debugRows.forEach(({input, val, getValue}) => {
+    debugRows.forEach(({ input, val, getValue, isSelect }) => {
         const v = getValue();
         input.value = v;
+        if (isSelect) return;                 // selects have no val span
         val.textContent = Number(v).toFixed(1);
     });
-    debugColors.forEach(({input, val, getHex}) => {
+    debugColors.forEach(({ input, val, getHex }) => {
         const h = getHex();
         input.value = h;
         val.textContent = h;
@@ -1785,6 +2418,7 @@ function logDebugValues() {
     console.log(`// move speed: ${f(debugMove.speed)}`);
     console.log(`// key light  (intensity=${f(keyLight.intensity)}, position=${v(keyLight.position)})`);
     console.log(`// fill light (intensity=${f(fillLight.intensity)}, position=${v(fillLight.position)})`);
+    console.log(`// sun 2      (intensity=${f(sun2Light.intensity)}, position=${v(sun2Light.position)})`);
     console.log('// localStorage:', DEBUG_STORAGE_KEY);
 }
 
@@ -2062,6 +2696,83 @@ const HAZARD_LAYERS = [
     'Absturz in Konstruktion',
 ];
 
+// Centres of the objects on the "Punkte ..." layers, in modelRoot space.
+// Points → each vertex. Meshes (spheres) → centre of the bounding box of ALL
+// vertices of the body, so a sphere split into several meshes still gives one centre.
+function collectPunkteCenters() {
+    modelRoot.updateMatrixWorld(true);
+    const invRoot = modelRoot.matrixWorld.clone().invert();
+    const out = new Map();                 // layer name -> [{name, c}]
+    const bodies = new Map();              // attribute node -> {layer, box}
+    const v = new THREE.Vector3();
+
+    const attrNodeOf = (node) => {
+        for (let n = node; n; n = n.parent) {
+            if (n.userData?.attributes?.layerIndex !== undefined) return n;
+        }
+        return null;
+    };
+    const push = (layer, name, c) => {
+        if (!out.has(layer)) out.set(layer, []);
+        out.get(layer).push({name, c});
+    };
+
+    modelRoot.traverse((node) => {
+        const pos = node.geometry?.attributes?.position;
+        if (!pos) return;
+        const an = attrNodeOf(node);
+        if (!an) return;
+        const layer = (modelLayers.get(node.userData.modelId) ?? [])[an.userData.attributes.layerIndex]?.name;
+        if (!layer || !/^punkte/i.test(layer)) return;
+
+        const m = invRoot.clone().multiply(node.matrixWorld);
+        const name = an.name || an.userData.attributes.name || an.uuid.slice(0, 8);
+
+        if (node.isPoints) {
+            for (let i = 0; i < pos.count; i++) {
+                v.fromBufferAttribute(pos, i).applyMatrix4(m);
+                push(layer, pos.count > 1 ? `${name}[${i}]` : name, v.clone());
+            }
+        } else {
+            if (!bodies.has(an)) bodies.set(an, {layer, name, box: new THREE.Box3()});
+            const b = bodies.get(an).box;
+            for (let i = 0; i < pos.count; i++) {
+                v.fromBufferAttribute(pos, i).applyMatrix4(m);
+                b.expandByPoint(v);
+            }
+        }
+    });
+
+    bodies.forEach(({layer, name, box}) => push(layer, name, box.getCenter(new THREE.Vector3())));
+    out.forEach((rows) => rows.sort((a, b) => a.name.localeCompare(b.name, undefined, {numeric: true})));
+    return out;
+}
+
+// Moves the hazard markers (dach-g1…, dach-r1…, wand-g1… etc.) onto the Punkte objects.
+// Only done per category when the counts match; otherwise the steps.js positions stay.
+function snapHazardMarkers() {
+    const centers = collectPunkteCenters();
+    const KEYS = {dach: /dach/i, wand: /wand/i, boden: /boden/i, konstr: /konstruktion/i};
+
+    Object.entries(KEYS).forEach(([key, re]) => {
+        const rows = [];
+        centers.forEach((r, layer) => { if (re.test(layer)) rows.push(...r); });
+
+        const idRe = new RegExp(`^${key}-[gr](\\d+)$`);
+        const items = [...hotspotItems].filter(([id]) => idRe.test(id));
+        const count = items.filter(([id]) => id.startsWith(`${key}-g`)).length;
+
+        if (rows.length !== count) {
+            console.warn(`[snap] ${key}: ${rows.length} Punkte objects vs ${count} markers – positions from steps.js kept`);
+            return;
+        }
+        items.forEach(([id, item]) => {
+            const idx = parseInt(idRe.exec(id)[1], 10) - 1;
+            item.local.copy(rows[idx].c);
+        });
+    });
+}
+
 function logLayerPositions() {
     modelRoot.updateMatrixWorld(true);
     const invRoot = modelRoot.matrixWorld.clone().invert();
@@ -2135,6 +2846,40 @@ function logLayerPositions() {
     console.log(text);
     navigator.clipboard?.writeText(text).catch(() => {});
 }
+
+// ----------------------------------------------------------------------------
+// Positions of the objects on the "Punkte ..." layers, in model space
+// (same coordinates as hotspot positions in steps.js).
+// Rhino points load as THREE.Points (not meshes), so they are not in layerInfo;
+// we walk the whole scene graph and read each object's layerIndex instead.
+// ----------------------------------------------------------------------------
+const POINT_LAYERS = [
+    'Punkte Absturzkante Dach',
+    'Punkte Absturzkante an Wandöffnung',
+    'Punkte Absturz in Konstruktion',
+    'Punkte Absturzkante an Bodenöffnung',
+];
+
+function logPointLayerPositions() {
+    const centers = collectPunkteCenters();
+    if (centers.size === 0) {
+        console.warn('[point layers] nothing found – check the "[layers]" console line');
+        return;
+    }
+    const f = (n) => (n === 0 ? 0 : n).toFixed(4);
+    const lines = [];
+    centers.forEach((rows, layer) => {
+        console.groupCollapsed(`${layer} (${rows.length})`);
+        console.table(rows.map((r) => ({name: r.name, x: +f(r.c.x), y: +f(r.c.y), z: +f(r.c.z)})));
+        console.groupEnd();
+        lines.push(`// ${layer} (${rows.length})`,
+            ...rows.map((r) => `position: [${f(r.c.x)}, ${f(r.c.y)}, ${f(r.c.z)}],  // ${r.name}`), '');
+    });
+    const text = lines.join('\n');
+    console.log(text);
+    navigator.clipboard?.writeText(text).catch(() => {});
+}
+
 
 function ensureClickMarker() {
     if (clickMarker) return clickMarker;
@@ -2244,6 +2989,14 @@ function initServerSentEvents() {
         if (!event.data || event.data === '[]') return;
         const deg = parseFloat(event.data.replace('[', '').replace(']', ''));
         if (!Number.isNaN(deg)) {
+            // deadband: sensor noise below ENCODER_DEADBAND_DEG must not wiggle the model
+            let dd = Math.abs(deg - lastAcceptedDeg) % 360;
+
+            if (dd > 180) dd = 360 - dd;
+            if (lastAcceptedDeg !== null && dd < ENCODER_DEADBAND_DEG) return;
+            lastAcceptedDeg = deg;
+
+            markActivity();
             targetYaw = THREE.MathUtils.degToRad(deg);
             checkRotateTrigger(deg);        // screensaver: model moved → leave step 0
         }
@@ -2260,14 +3013,78 @@ function animate() {
 
     const t = 1 - Math.exp(-rotationLerpSpeed * dt);
     modelRoot.rotation.y = lerpAngle(modelRoot.rotation.y, targetYaw, t);
+    applyRotationPivot();
+
+    if (camTween) {
+        const k = Math.min(1, (now - camTween.start) / camTween.ms);
+        const e = k * k * (3 - 2 * k);                       // smoothstep
+        camera.position.lerpVectors(camTween.fromPos, camTween.toPos, e);
+        controls.target.lerpVectors(camTween.fromTarget, camTween.toTarget, e);
+        if (k >= 1) {
+            camera.position.copy(camTween.toPos);            // land exactly on the saved view
+            controls.target.copy(camTween.toTarget);
+            controls.enableDamping = true;
+            camTween = null;
+            readCameraFromView();                            // keep debug sliders in sync
+        }
+    }
 
     updateDebugMovement(dt);
+    if (freeMode) keepCameraAboveFloor();
     controls.update();
     applyViewShift(dt);
     modelRoot.updateMatrixWorld();
     updateHotspots();
     updateInfoOverlay();
+    updateLightViz();
     updateClickOverlay();
 
     renderer.render(scene, camera);
+}
+
+// ----------------------------------------------------------------------------
+// Idle timer: back to the screensaver after CONFIG.idleTimeoutMs without input
+// ----------------------------------------------------------------------------
+let lastActivity = performance.now();
+
+function markActivity() {
+    lastActivity = performance.now();
+}
+
+function initIdleTimer() {
+    const limit = CONFIG.idleTimeoutMs ?? 0;
+    if (!(limit > 0)) return;
+
+    ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart']
+        .forEach((ev) => window.addEventListener(ev, markActivity, {passive: true}));
+
+    setInterval(() => {
+        if (!flow || flow.current?.overlay === 'screensaver') return;   // already there
+        if (debugOpen) return;                                           // never while debugging
+        if (performance.now() - lastActivity < limit) return;
+
+        closeWebsiteOverlay();
+        closeHotspotOverlay();
+        closeInfoBox();
+        if (freeMode) setFreeMode(false);
+        flow.reset(CONFIG.startStep);        // screensaver, history cleared
+    }, 1000);
+}
+
+// ----------------------------------------------------------------------------
+// Colour helpers (Gefahrstoffe popups)
+// ----------------------------------------------------------------------------
+
+// mix a hex colour with white: amount 0 = unchanged, 1 = white
+function lightenHex(hex, amount) {
+    const c = new THREE.Color(hex);
+    c.lerp(new THREE.Color('#ffffff'), amount);
+    return '#' + c.getHexString();
+}
+
+// dark or white text, whichever reads better on the colour
+function textOn(hex) {
+    const c = new THREE.Color(hex);
+    const lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    return lum > 0.55 ? '#0b2a55' : '#ffffff';
 }

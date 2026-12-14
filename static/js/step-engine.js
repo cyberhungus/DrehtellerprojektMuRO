@@ -12,6 +12,9 @@
 //   step.active     id of the button (main or sub) that is highlighted.
 //                   Because it comes from the step, the choice is automatically
 //                   exclusive: entering a step deactivates all other buttons.
+//   step.nearestOnly  ['dach-g', ...] id prefixes; of the step's hotspots with
+//                   such a prefix only the one closest to the camera is shown
+//                   (flow.nearestFilter(distances)).
 //   hotspot.goto    clicking this hotspot leads to that step
 //                   (flow.hotspotAction(id, hotspots)).
 
@@ -29,6 +32,7 @@ export class StepFlow {
         this.onChange = onChange ?? (() => {});
         this.history = [];          // ids we came from, newest last
         this.currentId = null;
+        this.nearestState = new Map();   // prefix -> id currently chosen (for hysteresis)
     }
 
     get current() {
@@ -70,6 +74,32 @@ export class StepFlow {
     hotspotAction(hotspotId, hotspots = {}) {
         const target = hotspots[hotspotId]?.goto;
         return target ? this.goTo(target) : false;
+    }
+
+    /**
+     * Applies step.nearestOnly. `distances` maps hotspot id → distance to the camera.
+     * Returns the set of ids to hide. 5 % hysteresis keeps the choice from flickering
+     * when two markers are about equally far away.
+     */
+    nearestFilter(distances, hysteresis = 0.05) {
+        const hidden = new Set();
+        for (const prefix of this.current?.nearestOnly ?? []) {
+            let best = null, bestD = Infinity;
+            for (const [id, d] of distances) {
+                if (id.startsWith(prefix) && d < bestD) { best = id; bestD = d; }
+            }
+            if (best === null) continue;
+
+            const cur = this.nearestState.get(prefix);
+            const curD = cur !== undefined ? distances.get(cur) : undefined;
+            if (curD !== undefined && curD <= bestD * (1 + hysteresis)) best = cur;
+            this.nearestState.set(prefix, best);
+
+            for (const id of distances.keys()) {
+                if (id.startsWith(prefix) && id !== best) hidden.add(id);
+            }
+        }
+        return hidden;
     }
 
     /** Step the RIGHT arrow leads to, or null. */
@@ -133,6 +163,12 @@ export class StepFlow {
                 }
             }
             for (const h of s.hotspots ?? []) if (!(h in hotspots)) problems.push(`${where}: unknown hotspot "${h}"`);
+
+            for (const prefix of s.nearestOnly ?? []) {
+                if (!(s.hotspots ?? []).some((h) => h.startsWith(prefix))) {
+                    problems.push(`${where}: nearestOnly "${prefix}" matches none of the step's hotspots`);
+                }
+            }
         }
 
         for (const [id, h] of Object.entries(hotspots)) {
@@ -146,6 +182,7 @@ export class StepFlow {
 
     #enter(id) {
         this.currentId = id;
+        this.nearestState.clear();
         this.onChange(this.current);
     }
 }

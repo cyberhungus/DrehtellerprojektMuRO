@@ -1,14 +1,163 @@
 /* app.css — layout modelled on the "BIM Safety Check" screenshot:
    white header strip · grey 3D stage · blue button bar. */
 
+/* ---------- typeface: Source Sans 3 (files in static/BGBAU/fonts/) ----------
+   SourceSans3-<Weight>[Italic] with .woff2, .ttf or .otf (the first one that exists is used). */
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: normal;
+    font-weight: 200;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-ExtraLight.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-ExtraLight.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-ExtraLight.otf") format("opentype");
+}
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: italic;
+    font-weight: 200;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-ExtraLightItalic.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-ExtraLightItalic.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-ExtraLightItalic.otf") format("opentype");
+}
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: normal;
+    font-weight: 300;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-Light.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-Light.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-Light.otf") format("opentype");
+}
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: italic;
+    font-weight: 300;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-LightItalic.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-LightItalic.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-LightItalic.otf") format("opentype");
+}
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: normal;
+    font-weight: 400;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-Regular.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-Regular.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-Regular.otf") format("opentype");
+}
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: italic;
+    font-weight: 400;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-Italic.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-Italic.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-Italic.otf") format("opentype");
+}
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: normal;
+    font-weight: 500;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-Medium.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-Medium.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-Medium.otf") format("opentype");
+}
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: italic;
+    font-weight: 500;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-MediumItalic.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-MediumItalic.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-MediumItalic.otf") format("opentype");
+}
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: normal;
+    font-weight: 600;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-SemiBold.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-SemiBold.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-SemiBold.otf") format("opentype");
+}
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: italic;
+    font-weight: 600;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-SemiBoldItalic.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-SemiBoldItalic.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-SemiBoldItalic.otf") format("opentype");
+}
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: normal;
+    font-weight: 700;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-Bold.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-Bold.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-Bold.otf") format("opentype");
+}
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: italic;
+    font-weight: 700;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-BoldItalic.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-BoldItalic.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-BoldItalic.otf") format("opentype");
+}
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: normal;
+    font-weight: 800;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-ExtraBold.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-ExtraBold.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-ExtraBold.otf") format("opentype");
+}
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: italic;
+    font-weight: 800;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-ExtraBoldItalic.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-ExtraBoldItalic.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-ExtraBoldItalic.otf") format("opentype");
+}
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: normal;
+    font-weight: 900;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-Black.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-Black.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-Black.otf") format("opentype");
+}
+@font-face {
+    font-family: "Source Sans 3";
+    font-style: italic;
+    font-weight: 900;
+    font-display: swap;
+    src: url("/static/BGBAU/fonts/SourceSans3-BlackItalic.woff2") format("woff2"),
+         url("/static/BGBAU/fonts/SourceSans3-BlackItalic.ttf") format("truetype"),
+         url("/static/BGBAU/fonts/SourceSans3-BlackItalic.otf") format("opentype");
+}
+
 :root {
-    --blue: #004a8f;
+    --blue: #003e87;          /* BG BAU dark blue (Balken_dunkelblau) */
+    --blue-light: #cce7fb;    /* BG BAU light blue (Balken_hellblau / Kasten_hellblau) */
     --cyan: #00d8f0;
-    --stage: #666666;
+    --stage: #d3e6f5;
     --pill-bg: #555555;
-    --header-h: 60px;
-    --footer-h: 50px;
-    font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    --header-h: 59px;
+    --footer-h: 59px;
+    --menu-top: 59px;      /* distance of the menu from the top of the window (was 22px) */
+    font-family: "Source Sans 3", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
 }
 
 * { box-sizing: border-box; }
@@ -52,70 +201,108 @@ button { font-family: inherit; cursor: pointer; }
     letter-spacing: 0.2em;
 }
 #logo-placeholder:active { background: #eef2f6; }
+#logo-placeholder.has-logo {
+    width: auto;
+    height: 34px;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+}
+#logo-placeholder.has-logo img { display: block; height: 100%; width: auto; pointer-events: none; }
 
 /* ---------- stage ---------- */
 #stage {
     position: relative;
     background: var(--stage);
-    overflow: hidden;
+    overflow: visible;   /* the step menu reaches up over the header strip */
+    min-height: 0;       /* grid item: without this the canvas size would stretch the row and push the footer off-screen */
+    min-width: 0;
 }
 #stage canvas { display: block; width: 100%; height: 100%; }
 
-/* ---------- step buttons (top right) ---------- */
+/* ---------- step menu (top right) ----------
+   One connected panel: dark-blue header (1st main button) · light-blue list with
+   chevrons (sub buttons) · light-blue footer bar (2nd main button).
+   Sized in vw so it scales with the screen; it starts 22 px from the window top,
+   i.e. it overlaps the white header strip. */
 #step-actions {
     position: absolute;
-    top: 48px;
+   top: calc(var(--menu-top) - var(--header-h));
     right: 0;
     z-index: 5;
     display: flex;
     flex-direction: column;
-    align-items: flex-end;
-    gap: 16px;
+    align-items: stretch;
+    width: 22.6vw;
+    min-width: 280px;
+    font-size: clamp(14px, 1.18vw, 26px);
+    background: var(--blue-light);
+    border: 2px solid var(--blue);
+    border-right: none;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
 }
 
 .step-btn {
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 14px 28px 14px 20px;
-    border: 4px solid var(--cyan);
-    border-right: none;
-    border-radius: 999px 0 0 999px;
-    background: var(--pill-bg);
-    color: var(--cyan);
-    font-size: 20px;
-    font-weight: 700;
-    letter-spacing: 0.01em;
-    text-transform: uppercase;
-    white-space: nowrap;
-    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.3);
-    animation: step-btn-in 0.35s ease both;
-    transition: background 0.15s ease, transform 0.1s ease;
-}
-.step-btn:hover { background: #4a4a4a; }
-.step-btn:active { transform: scale(0.97); }
-.step-btn:nth-child(2) { animation-delay: 0.08s; }
-
-.step-btn-icon {
-    display: inline-flex;
-    width: 32px;
-    height: 32px;
-    flex: none;
-}
-.step-btn-icon svg, .step-btn-icon img {
     width: 100%;
-    height: 100%;
-    fill: none;
-    stroke: var(--cyan);
-    stroke-width: 2;
-    stroke-linecap: round;
-    stroke-linejoin: round;
+    margin: 0;
+    padding: 0.28em 1.5em 0.28em 1.5em;
+    border: none;
+    border-radius: 0;
+    background: var(--blue-light);
+    color: var(--blue);
+    font-size: 1em;
+    font-weight: 600;
+    line-height: 1.5;
+    text-align: left;
+    text-transform: none;
+    white-space: nowrap;
+    box-shadow: none;
+    transition: background 0.15s ease;
+}
+.step-btn:hover { background: #bcdcf6; }
+/* sub buttons: light, active = underlined */
+.step-btn.active span {
+    text-decoration: underline;
+    text-decoration-thickness: 2px;
+    text-underline-offset: 0.3em;
 }
 
-@keyframes step-btn-in {
-    from { opacity: 0; transform: translateX(40px); }
-    to   { opacity: 1; transform: none; }
+.step-btn-sub {
+    padding-left: 1.1em;
+    padding-block: 0.6em;    /* new, was 0.28em inherited from .step-btn */
 }
+
+.step-btn-sub::before {
+    content: '';
+    flex: none;
+    width: 1em;
+    height: 1em;
+    margin-right: 0.35em;
+    background: url("/static/BGBAU/images/ui/Pfeil_Kasten_hellblau.png") center / 2.5em no-repeat;
+}
+/* main buttons (Absturzrisiken / Gefahrstoffe): identical size and behaviour */
+.step-btn-head,
+.step-btn-foot {
+    padding-block: 0.95em;   /* was 0.75em */
+    font-size: 1em;
+    font-weight: 700;
+    line-height: 1.5;
+}
+
+/* divider between the two buttons */
+.step-btn-foot { border-top: 2px solid var(--blue); }
+#step-actions.has-sub .step-btn-head { border-bottom: 2px solid var(--blue); }
+
+/* active = dark blue, white text, no underline */
+.step-btn-head.active,
+.step-btn-foot.active { background: var(--blue); color: #fff; }
+.step-btn-head.active:hover,
+.step-btn-foot.active:hover { background: #00347a; }
+.step-btn-head.active span,
+.step-btn-foot.active span { text-decoration: none; }
 
 /* ---------- bottom bar ---------- */
 #footer {
@@ -152,7 +339,32 @@ button { font-family: inherit; cursor: pointer; }
 .bar-btn:disabled { opacity: 0.3; cursor: default; }
 .bar-btn.active { background: var(--cyan); border-color: var(--cyan); }
 .bar-btn.active svg { stroke: var(--blue); }
-#btn-free { margin-left: 14px; }
+#btn-free { margin-left: 0; }
+
+/* image buttons (Vor / Zurück / 360° icons: white circle with black glyph) */
+.bar-btn.has-img {
+    width: 44px;
+    height: 44px;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+}
+.bar-btn.has-img img { display: block; width: 100%; height: 100%; pointer-events: none; }
+.bar-btn.has-img:hover { background: transparent; filter: brightness(0.92); }
+.bar-btn.has-img.active { background: transparent; }
+
+/* 360° button: thin white ring while inactive. The icon PNGs have a transparent margin
+   (circle = 75.6 % of the image), so the ring is inset to match the circle of the
+   Website / active icon exactly. */
+#btn-free.has-img { position: relative; }
+#btn-free.has-img:not(.active)::after {
+    content: '';
+    position: absolute;
+    inset: 12.2%;
+    border: 2px solid #fff;
+    border-radius: 50%;
+    pointer-events: none;
+}
 
 #brand {
     margin-left: auto;
@@ -164,6 +376,7 @@ button { font-family: inherit; cursor: pointer; }
     letter-spacing: 0.01em;
     text-transform: uppercase;
 }
+#brand img { width: 26px; height: 26px; display: block; }
 #brand svg { width: 20px; height: 20px; fill: none; stroke: #fff; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 
 /* ---------- hotspots ---------- */
@@ -171,6 +384,9 @@ button { font-family: inherit; cursor: pointer; }
 
 .hotspot-btn {
     position: absolute;
+    left: 0;
+    top: 0;                  /* position is set via transform in updateHotspots() */
+    will-change: transform;
     display: none;
     align-items: center;
     justify-content: center;
@@ -180,19 +396,23 @@ button { font-family: inherit; cursor: pointer; }
     border: none;
     border-radius: 50%;
     background: transparent;
-    transform: translate(-50%, -50%);
     pointer-events: auto;
     cursor: pointer;
-    /* active look: steady cyan halo around the disc (replaces the pulse ring) */
-    box-shadow:
-        0 0 0 1px rgba(0, 216, 240, 0.9),
-        0 0 10px 3px rgba(0, 216, 240, 0.6),
-        0 0 28px 12px rgba(0, 140, 220, 0.45);
+    box-shadow: none;
 }
 .hotspot-btn.visible { display: flex; }
+.hotspot-btn { transition: scale 0.15s ease; }
+.hotspot-btn.selected { scale: 1.6; z-index: 2; }   /* marker whose info box is open */
 .hotspot-btn svg,
 .hotspot-btn img { width: 100%; height: 100%; border-radius: 50%; pointer-events: none; display: block; }
-
+.hotspot-btn.hotspot-dot {
+    width: 30px;
+    height: 30px;
+    background: #7fd0f8;
+    border: 3px solid #fff;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+.hotspot-btn.hotspot-dot:hover { background: #a9e2fc; }
 
 
 /* ---------- hotspot overlay ---------- */
@@ -300,3 +520,124 @@ button { font-family: inherit; cursor: pointer; }
     height: 100%;
     border: none;
 }
+
+#info-box {
+    position: absolute;
+    left: 0;
+    top: 0;
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    max-height: 100%;
+    overflow: hidden;
+    background: var(--blue-light);
+    border: 2px solid var(--blue);
+    box-shadow: 4px 0 18px rgba(0, 0, 0, 0.35);
+    transform: translateX(-104%);
+    transition: transform 0.35s ease;
+}
+#info-box.open { transform: none; }
+
+.info-box-head {
+    flex: none;
+    position: relative;
+    height: 34px;
+    background: var(--blue) center / 100% 100% no-repeat;
+}
+.info-box-close {
+    position: absolute;
+    top: 50%;
+    right: 8px;
+    width: 26px;
+    height: 26px;
+    padding: 5px;
+    border: none;
+    background: transparent;
+    transform: translateY(-50%);
+}
+.info-box-close svg { width: 100%; height: 100%; fill: none; stroke: #fff; stroke-width: 1.5; stroke-linecap: square; }
+
+#info-box section {
+    flex: 1 1 auto;
+    min-height: 0;              /* allows the section to shrink below its content */
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+}
+#info-box h3 {
+    flex: none;
+    margin: 0;
+    padding: 4px 10px;
+    min-height: 26px;
+    background: var(--blue-light) center / 100% 100% no-repeat;
+    color: var(--blue);
+    font-size: 0.9rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+}
+#info-box section img {
+    flex: 1 1 auto;
+    min-height: 0;              /* image shrinks with the box */
+    display: block;
+    width: calc(100% - 12px);
+    margin: 0 6px 6px;
+    object-fit: contain;        /* keep the aspect ratio, no cropping */
+    background: #fff;
+}
+
+.info-box-title {
+    position: absolute;
+    left: 12px;
+    right: 44px;                /* keeps clear of the close button */
+    top: 50%;
+    transform: translateY(-50%);
+    color: #fff;
+    font-size: 1rem;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+}
+
+/* ---------- Gefahrstoffe popup: title bar · subtitle box · list rows ---------- */
+#info-box.gf { background: #fff; }
+
+
+
+
+/* REPLACE .gf-sub with: */
+.gf-sub {
+    flex: none;
+    margin: 0 0 8px;
+    padding: 10px 12px;
+    min-height: 44px;
+    background: var(--blue-light) center / 100% 100% no-repeat;
+    color: var(--blue);
+    font-size: 1.25rem;       /* larger than the 0.9rem section titles */
+    font-weight: 600;
+    letter-spacing: 0.02em;
+}
+
+
+.gf-row {
+    flex: none;
+    display: flex;
+    align-items: center;
+    min-height: 40px;
+    margin: 0 8px;
+    background: #d9e6f2;
+    color: #33404d;
+    font-size: 0.95rem;
+}
+.gf-row.alt { background: #eaf5f8; }
+.gf-row:last-child { margin-bottom: 8px; }
+.gf-swatch {
+    flex: none;
+    align-self: stretch;
+    width: 34px;
+    margin-right: 14px;
+    background: #a9c0de;
+}
+.gf-row.alt .gf-swatch { background: #d9e6f2; }
