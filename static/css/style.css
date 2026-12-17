@@ -566,7 +566,7 @@ button { font-family: inherit; cursor: pointer; }
 }
 #info-box h3 {
     flex: none;
-    margin: 0;
+    margin: 0 6px;              /* same side inset as the images below */
     padding: 4px 10px;
     min-height: 26px;
     background: var(--blue-light) center / 100% 100% no-repeat;
@@ -582,7 +582,7 @@ button { font-family: inherit; cursor: pointer; }
     width: calc(100% - 12px);
     margin: 0 6px 6px;
     object-fit: contain;        /* keep the aspect ratio, no cropping */
-    background: #fff;
+    background: transparent;    /* images have a transparent background: the light blue of the box shows through (was #fff) */
 }
 
 .info-box-title {

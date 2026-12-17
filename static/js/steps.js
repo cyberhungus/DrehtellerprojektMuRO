@@ -74,6 +74,8 @@ const gfInfo = (title, subtitle, items, position, part) =>
 
 const PLACEHOLDER = 'static/images/hotspots/placeholder.jpg';
 const CONTENT_DIR = 'static/BGBAU/images/content/';
+// section entry: title = file name (without .png)
+const img = (name) => ({title: name, image: CONTENT_DIR + name + '.png'});
 
 // UI images (BG BAU style) – all files live in static/BGBAU/images/ui/
 const UI_DIR = 'static/BGBAU/images/ui/';
@@ -257,39 +259,39 @@ gf_hellorange: [{mesh: '(^|,)\\s*hell\\s*orange\\s*(,|$)'}],
         // and dach-r1…, wand-r1…, … (all red, "Absturzsicherung" overview)
         ...HAZARD_HOTSPOTS,
 
-        // Info markers with associated images
-        'dach-i1': info('Dach/Decke 1', [0, 0, 0], [
-            { title: 'Seitenschutz freistehend 2', image: CONTENT_DIR + 'Seitenschutz freistehend 2.png' },
-            { title: 'Randsicherung 1', image: CONTENT_DIR + 'Randsicherung 1.png' },
-            { title: 'Gerüst 1', image: CONTENT_DIR + 'Gerüst 1.png' },
+        // Info markers with associated images (files in CONTENT_DIR, see img())
+        'dach-i1': info('Dach/Decke', [0, 0, 0], [
+            img('Seitenschutz freistehend'),
+            img('Randsicherung'),
+            img('Gerüst'),
         ]),
-        'wand-i1': info('Wandöffnung 1', [0, 0, 0], [
-            { title: 'Seitenschutz freistehend 2', image: CONTENT_DIR + 'Seitenschutz freistehend 2.png' },
-            { title: 'Seitenschutz Wand Holz 1', image: CONTENT_DIR + 'Seitenschutz Wand Holz 1.png' },
-            { title: 'Gerüst 1', image: CONTENT_DIR + 'Gerüst 1.png' },
+        'wand-i1': info('Wandöffnung', [0, 0, 0], [
+            img('Seitenschutz freistehend'),
+            img('Seitenschutz Wand Holz'),
+            img('Gerüst'),
         ]),
-        'boden-i1': info('Bodenöffnung 1', [0, 0, 0], [
-            { title: 'Abdeckung 2', image: CONTENT_DIR + 'Abdeckung 2.png' },
-            { title: 'Seitenschutz freistehend 2', image: CONTENT_DIR + 'Seitenschutz freistehend 2.png' },
-            { title: 'Schutznetz 1', image: CONTENT_DIR + 'Schutznetz 1.png' },
+        'boden-i1': info('Bodenöffnung', [0, 0, 0], [
+            img('Abdeckung'),
+            img('Seitenschutz freistehend'),
+            img('Schutznetz'),
         ]),
-        'konstr-i1': info('Konstruktion 1', [0, 0, 0], [
-            { title: 'Schutznetz 1', image: CONTENT_DIR + 'Schutznetz 1.png' },
-            { title: 'Abdeckung 2', image: CONTENT_DIR + 'Abdeckung 2.png' },
-            { title: 'Gerüst 1', image: CONTENT_DIR + 'Gerüst 1.png' },
+        'konstr-i1': info('Konstruktion', [0, 0, 0], [
+            img('Schutznetz'),
+            img('Arbeitsplattformnetz'),
+            img('Raumgerüst'),
         ]),
         // Fallback popup for "Alle Risiken": normally every marker opens the popup
         // of its own type via hotspot.infoId.
         'alle-i1': info('Alle Gefahrenstellen', [0, 0, 0], [
-            { title: 'Randsicherung 1', image: CONTENT_DIR + 'Randsicherung 1.png' },
-            { title: 'Abdeckung 2', image: CONTENT_DIR + 'Abdeckung 2.png' },
-            { title: 'Schutznetz 1', image: CONTENT_DIR + 'Schutznetz 1.png' },
+            img('Randsicherung'),
+            img('Abdeckung'),
+            img('Schutznetz'),
         ]),
         'sicher-i1': {
-            ...info('Sicherheitsobjekt 1', [0, 0, 0], [
-                { title: 'Schutznetz 1', image: CONTENT_DIR + 'Schutznetz 1.png' },
-                { title: 'Seitenschutz freistehend 2', image: CONTENT_DIR + 'Seitenschutz freistehend 2.png' },
-                { title: 'Seitenschutz Wand Holz 1', image: CONTENT_DIR + 'Seitenschutz Wand Holz 1.png' },
+            ...info('Sicherheitsobjekt', [0, 0, 0], [
+                img('Schutznetz'),
+                img('Seitenschutz freistehend'),
+                img('Seitenschutz Wand Holz'),
             ]),
             icon: UI.infoDot
         },
@@ -328,6 +330,9 @@ gf_hellorange: [{mesh: '(^|,)\\s*hell\\s*orange\\s*(,|$)'}],
 'gf-i5b': gfInfo('Beton', 'Maurer- und Betonhandwerk > Betonieren',
     ['Beton', 'Betontrennmittel/Schalöl', 'Sägen, Schleifen, Bohren, Stemmen'],
     [647.4439, 62.2936, -26.5390], 'gf_orange'),
+'gf-i5c': gfInfo('Beton', 'Maurer- und Betonhandwerk > Betonieren',
+    ['Beton', 'Betontrennmittel/Schalöl', 'Sägen, Schleifen, Bohren, Stemmen'],
+    [-111.9532, 18.6473, 414.8034], 'gf_orange'),
     },
 
     steps: [
@@ -444,7 +449,7 @@ gf_hellorange: [{mesh: '(^|,)\\s*hell\\s*orange\\s*(,|$)'}],
     gf_hellorange:  GF.hellorange,
 },
             hotspots: ['gf-i1', 'gf-i1b', 'gf-i1c', 'gf-i1d', 'gf-i2', 'gf-i3',
-           'gf-i4', 'gf-i4b', 'gf-i4c', 'gf-i5', 'gf-i5b'],
+           'gf-i4', 'gf-i4b', 'gf-i4c', 'gf-i5', 'gf-i5b', 'gf-i5c'],
             forward: false,
             buttons: [B_ABSTURZ, B_GEFAHR],
             active: 'gefahr',
