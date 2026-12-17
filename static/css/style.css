@@ -582,7 +582,7 @@ button { font-family: inherit; cursor: pointer; }
     width: calc(100% - 12px);
     margin: 0 6px 6px;
     object-fit: contain;        /* keep the aspect ratio, no cropping */
-    background: transparent;    /* images have a transparent background: the light blue of the box shows through (was #fff) */
+    background: rgba(233, 233, 233, 0);    /* images have a transparent background: the light blue of the box shows through (was #fff) */
 }
 
 .info-box-title {

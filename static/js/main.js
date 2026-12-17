@@ -94,6 +94,8 @@ const tintCache = new WeakMap();             // Material -> Map<hex, tinted clon
 let websiteOverlayEl = null;
 let websiteFrameEl = null;
 let websiteBtnEl = null;
+let clickDummyBtnEl = null;
+let clickDummyUrl = null;                    // set per step: Absturz -> /clickdummy, Gefahren -> /clickdummy2
 
 
 let renderer, scene, camera, controls;
@@ -1021,7 +1023,20 @@ function onStepChange(step) {
     renderActions(step);
     setActiveHotspots(step.hotspots ?? []);
     applyMarkerIcon(step);
+    updateClickDummyButton(step);
     updateNav();
+}
+
+// The click-dummy button is only visible in the Absturz and Gefahren sections.
+// Absturz: every step whose active main button is 'absturz' or that shows the category
+// menu (subButtons) -> /clickdummy.  Gefahren: active main button 'gefahr' -> /clickdummy2.
+function updateClickDummyButton(step) {
+    if (!clickDummyBtnEl) return;
+    let url = null;
+    if (step.active === 'gefahr') url = '/clickdummy2';
+    else if (step.active === 'absturz' || (step.subButtons ?? []).length) url = '/clickdummy';
+    clickDummyUrl = url;
+    clickDummyBtnEl.style.display = url ? '' : 'none';
 }
 
 function renderActions(step) {
@@ -1462,13 +1477,65 @@ function openInfoBox(def) {
     if (gf) {
         const base = gfColors[def.part] ?? GF_DEFAULTS[def.part] ?? '#4fb3f5';
 
+        // Top headline: darker shade of the material colour, Source Sans 3 ExtraBold
+        const headBg = base;                         // all three fields share one colour
+        const FONT = '"Source Sans 3", "Segoe UI", Arial, sans-serif';
+        const onBase = textOn(base);
+        const FIELD_H = '44px';                      // all three fields the same height
+        head.style.height = FIELD_H;
+        head.style.backgroundImage = 'none';
+        head.style.backgroundColor = headBg;
+        headTitle.style.color = textOn(headBg);
+        headTitle.style.fontFamily = FONT;
+        headTitle.style.fontWeight = '900';          // Black
+        headTitle.style.fontSize = '1.15rem';        // same size as the sub headline
+        close.querySelector('svg').style.stroke = textOn(headBg);
+
+        // Subtitle "A > B": A = sub headline, B = sub-sub headline
+        const parts = (def.subtitle ?? '').split('>').map((s) => s.trim()).filter(Boolean);
+        const subText = parts[0] ?? '';
+        const subSubText = parts.slice(1).join(' > ');
+
+        // Sub headline: the material colour itself, Source Sans 3 Light Italic
         const sub = document.createElement('div');
         sub.className = 'gf-sub';
-        sub.textContent = def.subtitle ?? '';
+        sub.textContent = subText;
         sub.style.backgroundImage = 'none';
         sub.style.backgroundColor = base;
         sub.style.color = textOn(base);
+        sub.style.fontSize = '1.15rem';              // same size as the top headline
+        sub.style.fontFamily = FONT;
+        sub.style.fontWeight = '600';                // SemiBold
+        sub.style.fontStyle = 'normal';
+        sub.style.height = FIELD_H;
+        sub.style.minHeight = FIELD_H;
+        sub.style.padding = '0 12px';
+        sub.style.display = 'flex';
+        sub.style.alignItems = 'center';
+        sub.style.borderTop = `2px solid ${onBase === '#ffffff' ? 'rgba(255,255,255,.55)' : 'rgba(11,42,85,.35)'}`;
         infoBoxEl.appendChild(sub);
+
+        // Sub-sub headline: below the sub headline, lighter shade, SemiBold (upright)
+        if (subSubText) {
+            sub.style.marginBottom = '0';
+            const subsub = document.createElement('div');
+            subsub.className = 'gf-sub gf-subsub';
+            subsub.textContent = subSubText;
+            subsub.style.backgroundImage = 'none';
+            subsub.style.backgroundColor = base;
+            subsub.style.color = onBase;
+            subsub.style.fontSize = '1.15rem';
+            subsub.style.fontFamily = FONT;
+            subsub.style.fontWeight = '300';         // Light Italic
+            subsub.style.fontStyle = 'italic';
+            subsub.style.borderTop = sub.style.borderTop;
+            subsub.style.height = FIELD_H;
+            subsub.style.minHeight = FIELD_H;
+            subsub.style.padding = '0 12px';
+            subsub.style.display = 'flex';
+            subsub.style.alignItems = 'center';
+            infoBoxEl.appendChild(subsub);
+        }
 
         def.items.forEach((text, i) => {
             const row = document.createElement('div');
@@ -1633,6 +1700,13 @@ function injectStyles() {
         .hotspot-btn.occluded { opacity: 0 !important; pointer-events: none !important; }
 
         .hotspot-btn.selected { transform: none !important; scale: 1.4; }
+
+        /* click-dummy button: 44px like the other image buttons; the white circle is
+           75.6 % of that (same as the circle inside the INFO / 360° PNGs) */
+        #btn-clickdummy { position: relative; }
+        #btn-clickdummy::before { content: ''; position: absolute; inset: 12.2%;
+            border-radius: 50%; background: #fff; }
+        #btn-clickdummy img { position: relative; width: 46%; height: 46%; object-fit: contain; }
     `;
     document.head.appendChild(st);
 }
@@ -1726,7 +1800,7 @@ function initUI() {
 
     setBtnImage(
         clickDummyBtn,
-        'static/BGBAU/images/ui/BSC_Icon.png', // your icon
+        'static/BGBAU/images/ui/BG-BAU_BIM-SafetyCheck_Wappen_schwarz_RGB.svg',
         'has-img'
     );
 
@@ -1740,29 +1814,23 @@ function initUI() {
         websiteBtnEl.nextSibling
     );
 
+    clickDummyBtn.style.display = 'none';      // only shown in the Absturz / Gefahren steps
+    clickDummyBtnEl = clickDummyBtn;
     clickDummyBtn.addEventListener('click', () => {
-        openWebsiteOverlay('/clickdummy');
+        if (clickDummyUrl) openWebsiteOverlay(clickDummyUrl);
     });
 
     $('hotspot-overlay-close').addEventListener('click', closeHotspotOverlay);
     overlayEl.addEventListener('click', (e) => { if (e.target === overlayEl) closeHotspotOverlay(); });
 
-    // Brand text at the right end of the bar
+    // Brand at the right end of the bar: one SVG (shield + "BIM Safety Check") instead of icon + text
     const brandEl = $('brand');
-    if (CONFIG.brandText) {
-        if (CONFIG.ui?.bsc) {
-            const bi = new Image();
-            bi.src = CONFIG.ui.bsc;
-            bi.alt = '';
-            bi.draggable = false;
-            brandEl.appendChild(bi);
-        } else {
-            brandEl.innerHTML = SHIELD_SVG;
-        }
-        const span = document.createElement('span');
-        span.textContent = CONFIG.brandText;
-        brandEl.appendChild(span);
-    }
+    const brandImg = new Image();
+    brandImg.src = 'static/BGBAU/images/ui/BG-BAU_BIM-SafetyCheck_mit_Wappen.svg';
+    brandImg.alt = 'BIM Safety Check';
+    brandImg.draggable = false;
+    brandImg.style.cssText = 'display:block; height:25px; width:auto; max-width:none;';
+    brandEl.replaceChildren(brandImg);
 
     injectStyles();
     initScreensaver();
@@ -3079,6 +3147,13 @@ function initIdleTimer() {
 function lightenHex(hex, amount) {
     const c = new THREE.Color(hex);
     c.lerp(new THREE.Color('#ffffff'), amount);
+    return '#' + c.getHexString();
+}
+
+// mix a hex colour with black: amount 0 = unchanged, 1 = black
+function darkenHex(hex, amount) {
+    const c = new THREE.Color(hex);
+    c.lerp(new THREE.Color('#000000'), amount);
     return '#' + c.getHexString();
 }
 

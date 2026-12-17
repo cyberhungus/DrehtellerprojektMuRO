@@ -211,7 +211,7 @@ export const CONFIG = {
     idleTimeoutMs: 2 * 60 * 1000,    // back to the screensaver after this much inactivity (0 = off)
 
     screensaver: {
-        image: 'static/BGBAU/images/ui/screensaver.jpg',
+        image: 'static/BGBAU/images/ui/screensaver.png',
         rotateThresholdDeg: 2,       // sensor change that counts as "model moved"
     },
 

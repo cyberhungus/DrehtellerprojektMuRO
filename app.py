@@ -353,6 +353,13 @@ def clickdummy():
         os.path.join(app.static_folder, 'BGBAU', 'clickdummy'),
         'clickdummy.html')
 
+@app.route('/clickdummy2')
+def clickdummy2():
+    return send_from_directory(
+        os.path.join(app.static_folder, 'BGBAU', 'clickdummy'),
+        'clickdummy2.html')
+
+
 @app.route('/bgbau')
 def bgbau_site():
     return send_from_directory(
