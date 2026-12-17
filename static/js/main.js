@@ -20,7 +20,7 @@ const SAFETY_GREEN = "#b5f3af";   // placeholder, replace with your safety-objec
 const GROUND_COLOR =  '#9a9a9a';  // Grundfläche: warm light grey, different from the white building
 const BG_COLOR =  '#d3e6f5';
 // Where the debug panel persists its camera/light values across reloads.
-const DEBUG_STORAGE_KEY = 'debug.cameraLights.v1';
+const DEBUG_STORAGE_KEY = 'debug.cameraLights.v2';
 
 // Shadow map types exposed in the debug panel.
 const SHADOW_TYPES = {
@@ -257,12 +257,21 @@ function initRenderer() {
     camera.position.set(-6, 4, 7);
     scene.add(camera);                               // required for the camera light
 
+    // Camera light from the old version: soft spot that travels with the camera (no shadows, too costly)
+    const cameraLight = new THREE.SpotLight(0xffffff, 8, 0, Math.PI / 4, 0.4, 1.5);
+    cameraLight.position.set(0, 0, 0.2);
+    cameraLight.castShadow = false;
+    const cameraLightTarget = new THREE.Object3D();
+    cameraLightTarget.position.set(0, 0, -1);
+    camera.add(cameraLight, cameraLightTarget);
+    cameraLight.target = cameraLightTarget;
+
     renderer = new THREE.WebGLRenderer({antialias: true});
     renderer.setPixelRatio(window.devicePixelRatio);
     renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFShadowMap;
-    renderer.toneMapping = THREE.NeutralToneMapping ?? THREE.ACESFilmicToneMapping;   // neutral = truer colours
-    renderer.toneMappingExposure = 1.0;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;   // smoother edges, hides remaining acne
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;   // as in the old version: filmic contrast curve
+    renderer.toneMappingExposure = 0.9;
     stageEl.prepend(renderer.domElement);
 
     controls = new OrbitControls(camera, renderer.domElement);
@@ -272,12 +281,12 @@ function initRenderer() {
     setControlsEnabled(false);
 
     // ---- Lights: two suns + a fill, all casting shadows, plus a soft sky bounce ----
-    scene.add(new THREE.HemisphereLight(0xdde8f5, 0x8c8780, 0.45));   // sky / ground bounce (was 0.9: less shadowless light)
+    scene.add(new THREE.AmbientLight(0xffffff, 1.325));   // as in the old version
 
     // Sun 1 (key): lower (~33° instead of ~45°) so the openings get real shadows.
     // Position = direction only; fitShadowCameras() sets distance + target.
-    keyLight = new THREE.DirectionalLight(0xfff2e0, 3.0);
-    keyLight.position.set(6, 5, 5);
+    keyLight = new THREE.DirectionalLight(0xffffff, 4);
+    keyLight.position.set(5.5, 6.5, -3);
     keyLight.castShadow = true;
     keyLight.shadow.mapSize.set(4096, 4096);
     keyLight.shadow.bias = -0.0003;
@@ -286,8 +295,8 @@ function initRenderer() {
     scene.add(keyLight, keyLight.target);
 
     // Fill: casts a (softer) shadow too, from the shaded side
-    fillLight = new THREE.DirectionalLight(0xc9d6e8, 0.35);
-    fillLight.position.set(-6, 3, -5);
+    fillLight = new THREE.DirectionalLight(0x3a5a8f, 0.3);
+    fillLight.position.set(-6, 3, 5);
     fillLight.castShadow = true;
     fillLight.shadow.mapSize.set(2048, 2048);        // half the key resolution: cheaper, fill shadows are soft anyway
     fillLight.shadow.bias = -0.0003;
@@ -296,8 +305,8 @@ function initRenderer() {
     scene.add(fillLight, fillLight.target);          // target must be in the scene to take effect
 
     // Sun 2: from the other side and lower, so its shadows cross the first sun's.
-    sun2Light = new THREE.DirectionalLight(0xffe8cc, 1.8);
-    sun2Light.position.set(-7, 6, 2);
+    sun2Light = new THREE.DirectionalLight(0xd6d6d6, 6.5);
+    sun2Light.position.set(4.8, 3, 7.7);
     sun2Light.castShadow = true;
     sun2Light.shadow.mapSize.set(4096, 4096);
     sun2Light.shadow.bias = -0.0003;
@@ -306,11 +315,9 @@ function initRenderer() {
     scene.add(sun2Light, sun2Light.target);
 
 
-tuneShadow(keyLight, 0.08);
-tuneShadow(sun2Light, 0.08);
-tuneShadow(fillLight, 0.15);        // 2048 map + low angle
-    fillLight.position.set(-6, 6, -5);     // was y = 3
-sun2Light.position.set(-7, 9, 2);      // was y = 6
+tuneShadow(keyLight, 0.05, -0.0008);     // less acne: more bias along the normal
+tuneShadow(sun2Light, 0.05, -0.0008);
+tuneShadow(fillLight, 0.1, -0.001);       // 2048 map + low angle
 
     // Keep the canvas matched to the grey stage (not the whole window).
     new ResizeObserver(resize).observe(stageEl);
@@ -459,11 +466,7 @@ async function loadModels() {
                 mats.forEach((m) => {
                     if (!m) return;
                     m.side = THREE.DoubleSide;
-                    if (m.isMeshStandardMaterial && !m.transparent) {
-    m.metalness = Math.min(m.metalness ?? 0, 0.05);
-    m.roughness = Math.max(m.roughness ?? 1, 0.8);
-}
-                    if (!materialBaseline.has(m)) {
+                                        if (!materialBaseline.has(m)) {
                         materialBaseline.set(m, {
                             transparent: !!m.transparent,
                             opacity: m.opacity ?? 1,
@@ -576,7 +579,6 @@ function registerLayers(root, modelId) {
             node.material = Array.isArray(node.material)
                 ? node.material.map((m) => { const c = m.clone(); c.color.set(GROUND_COLOR); return c; })
                 : (() => { const c = node.material.clone(); c.color.set(GROUND_COLOR); return c; })();
-             node.castShadow = false;
         }
 
         // ----------------------------------------------------
@@ -945,7 +947,7 @@ function setMeshTint(node, hex) {
 
 function setMeshTransparency(node, opacity) {
     if (!node.isMesh) return;
-    node.castShadow = !(opacity != null && opacity < 1);
+    node.castShadow = true;                   // everything casts a shadow, also see-through parts
     const mats = Array.isArray(node.material) ? node.material : [node.material];
 
     // Remember the node's authored materials so we can restore / re-clone later.
@@ -1553,7 +1555,7 @@ function openInfoBox(def) {
             const wrap = document.createElement('section');
             const h = document.createElement('h3');
             h.textContent = sec.title ?? '';
-            if (CONFIG.ui?.infoSec) h.style.backgroundImage = `url("${CONFIG.ui.infoSec}")`;
+           // if (CONFIG.ui?.infoSec) h.style.backgroundImage = `url("${CONFIG.ui.infoSec}")`;
             const img = document.createElement('img');
             img.src = sec.image ?? '';
             img.alt = sec.title ?? '';

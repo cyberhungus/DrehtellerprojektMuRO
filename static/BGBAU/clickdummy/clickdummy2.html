@@ -1,1 +1,330 @@
-<h1>PLATZHALTER</h1>
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Prüfbericht · AWF2 Gefahrstoffe</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono&family=IBM+Plex+Sans:wght@400;600;700&display=swap">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#EEF0F2;font-family:'IBM Plex Sans',Arial,sans-serif;color:#1B2733}
+.app{display:flex;gap:16px;max-width:1500px;margin:0 auto;padding:24px}
+.main{flex:1;min-width:0}
+.card{background:#fff;border:1px solid #DDE2E7;padding:18px 22px;margin-bottom:14px}
+.head{display:flex;align-items:center;gap:16px 24px;flex-wrap:wrap}
+.head-brand{flex:0 0 100%;min-width:0}
+.head-brand img{display:block;width:348px;max-width:100%;height:auto}
+.head .lbl{font-size:11px;letter-spacing:.06em;color:#4A5866;text-transform:uppercase}
+.head h1{margin:4px 0 10px;font-size:24px;color:#0B4F96}
+.meta{display:flex;gap:36px;font-size:13px}.meta div span{display:block}
+.meta .v{font-family:'IBM Plex Mono',monospace}
+.kpi{margin-left:auto;text-align:center;padding:0 22px;border-left:1px solid #DDE2E7;border-right:1px solid #DDE2E7}
+.kpi b{font-size:40px;color:#0B4F96;display:block;line-height:1}.kpi small{font-size:12px;color:#4A5866}
+.btns{display:flex;flex-direction:column;gap:8px}
+.btn{background:#fff;border:1.5px solid #0B4F96;color:#0B4F96;padding:9px 16px;font-size:13px;cursor:pointer;font-family:inherit}
+.btn.pri{background:#4FB3E8;border-color:#4FB3E8;color:#0B2540;font-weight:600}
+.btn:hover{filter:brightness(.96)}
+.filters{display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap}
+.filters label{font-size:11px;letter-spacing:.06em;color:#4A5866;text-transform:uppercase;display:flex;flex-direction:column;gap:6px}
+.filters select{min-width:170px;padding:8px 10px;border:1px solid #B8C0C8;font-family:inherit;font-size:13px;background:#fff}
+.reset{margin-left:auto;font-size:13px;color:#1B2733;text-decoration:underline;cursor:pointer;background:none;border:0}
+.bar{display:flex;justify-content:space-between;font-size:13px;margin:6px 2px 10px}
+.bar a{color:#0B4F96;font-weight:600;cursor:pointer}
+.g,.r{display:grid;grid-template-columns:minmax(320px,1fr) 90px 110px minmax(240px,1.1fr) 120px;align-items:center;column-gap:10px}
+.g{background:#0B4F96;color:#fff;font-size:12px;font-weight:700;letter-spacing:.04em;padding:14px 10px 14px 18px;text-transform:uppercase}
+.r{background:#fff;padding:10px 10px;border-bottom:1px solid #DDE2E7;font-size:13px}
+.n{text-align:right;font-family:'IBM Plex Mono',monospace}
+summary{list-style:none;cursor:pointer}summary::-webkit-details-marker{display:none}
+summary:hover{filter:brightness(.98)}
+.c1{position:relative}
+.cv{position:absolute;top:8px;width:8px;height:8px;border-right:2px solid #0B4F96;border-bottom:2px solid #0B4F96;transform:rotate(-45deg);transition:transform .15s}
+details[open]>summary .cv{transform:rotate(45deg)}
+.r.ph{background:#DCE8F5}.r.ph .t{font-size:19px;color:#0B4F96}
+.r.grp{background:#F2F7FC}.r.grp .t{font-size:16px}
+.r.cat .t{font-weight:400}
+.t{font-weight:700}.sub{color:#4A5866;font-size:12px;margin-top:2px}
+.ifc{font-family:'IBM Plex Mono',monospace;font-size:11px;color:#4A5866;background:#EEF0F2;padding:1px 6px;margin-left:8px;font-weight:400}
+.chip{display:inline-block;background:#D6E6F7;color:#0B4F96;padding:3px 8px;font-size:12px;margin:2px 4px 2px 0}
+.chip.web{background:#E6E9EC;color:#3A4651}
+.plus{background:#E6E9EC;color:#3A4651;padding:3px 7px;font-size:12px}
+.fail{border-left:6px solid #B3261E}.ok{border-left:6px solid #0B4F96}.warn{border-left:6px solid #B26A00}
+.badge{display:inline-block;font-size:11px;padding:2px 8px;margin-left:10px;font-weight:600;vertical-align:middle}
+.badge.ann{background:#FFF1D6;color:#8A5300}.badge.f{background:#F9DEDC;color:#B3261E}
+.empty{padding:30px;text-align:center;color:#4A5866;background:#fff}
+/* Seitenpanel */
+.side{width:430px;flex:none;background:#fff;border:1px solid #DDE2E7;align-self:flex-start;position:sticky;top:16px;max-height:calc(100vh - 32px);overflow:auto;display:none}
+.side.open{display:block}
+.side .sh{display:flex;align-items:flex-start;gap:10px;padding:16px 18px 10px;border-bottom:1px solid #DDE2E7}
+.side .sh .lbl{font-size:10px;letter-spacing:.06em;color:#4A5866;text-transform:uppercase}
+.side .sh .tag{font-size:11px;background:#D6E6F7;color:#0B4F96;padding:2px 6px;margin-left:6px;font-family:'IBM Plex Mono',monospace}
+.side h3{margin:8px 0 2px;font-size:18px}.side .sub{margin-bottom:4px}
+.x{margin-left:auto;border:1px solid #B8C0C8;background:#fff;width:28px;height:28px;cursor:pointer;font-size:16px;line-height:1}
+.sec{padding:12px 18px}
+.sec h4{margin:0 0 8px;font-size:11px;letter-spacing:.06em;color:#4A5866;text-transform:uppercase}
+.tt{width:100%;border-collapse:collapse;font-size:13px}
+.tt th{background:#4A90D9;color:#fff;text-align:left;padding:8px 10px;font-weight:600}
+.tt td{padding:7px 10px;border-bottom:1px solid #fff;vertical-align:top}
+.tt tr.bb td{background:#BFD3EA;font-weight:600}
+.tt tr.eb td{background:#E4EEF8}.tt tr.eb td:first-child{padding-left:24px}
+.tt a{color:#0B4F96}
+.fs{border-left:4px solid #0B4F96;background:#F5F8FB;margin-bottom:6px;padding:8px 10px;font-size:12px}
+.fs.f{border-left-color:#B3261E;background:#FCEEEE}
+.fs .row1{display:flex;justify-content:space-between;color:#4A5866}
+.fs .guid{font-family:'IBM Plex Mono',monospace;font-size:12px;color:#1B2733;margin-top:3px}
+.fs .mat{margin-top:3px}
+@media print{.side,.filters,.btns{display:none!important}.app{padding:0}details{display:block}}
+</style>
+</head>
+<body>
+<div class="app">
+ <div class="main">
+  <div class="card head">
+   <div class="head-brand"><img src="data:image/png;base64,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" width="348" height="49" alt="meine BG BAU | BG BAU Safety Check"></div>
+   <div>
+    <div class="lbl">Prüfbericht · AWF2 Gefahrstoffe</div>
+    <h1 id="proj">Testprojekt</h1>
+    <div class="meta">
+     <div><span class="lbl">Prüfwerkzeug</span><span id="tool">VDC Manager 4.2</span></div>
+     <div><span class="lbl">Stand</span><span class="v" id="date">14.12.2026</span></div>
+    </div>
+   </div>
+   <div class="kpi"><b id="kpiN">0</b><small>Bauteile<br>gesamt</small></div>
+   <div class="btns">
+    <button class="btn pri" onclick="window.print()">⤓ Export als PDF</button>
+    <button class="btn" onclick="document.getElementById('file').click()">CSV-Prüfbericht laden</button>
+    <input type="file" id="file" accept=".csv,.txt" style="display:none">
+   </div>
+  </div>
+
+  <div class="card filters">
+   <label>Phase<select id="fPh"></select></label>
+   <label>Geschoss<select id="fSt"></select></label>
+   <label>Bauteilgruppe<select id="fGr"></select></label>
+   <label>Baubereich<select id="fBb"></select></label>
+   <button class="reset" onclick="resetF()">Filter zurücksetzen</button>
+  </div>
+
+  <div class="bar"><span id="cnt"></span><a id="tog" onclick="toggleAll()">Alle einklappen</a></div>
+  <div class="g"><div>Phase / Bauteilgruppe / Materialkategorie</div><div class="n">Bauteile</div><div class="n">Fläche [m²]</div><div>WINGIS-Baubereiche</div><div></div></div>
+  <div id="tree"></div>
+ </div>
+
+ <aside class="side" id="side">
+  <div class="sh">
+   <div style="flex:1">
+    <div><span class="lbl">Kategorie-Detail</span><span class="tag" id="sPh"></span></div>
+    <h3 id="sT"></h3><div class="sub" id="sS"></div>
+   </div>
+   <button class="x" onclick="closeSide()">×</button>
+  </div>
+  <div class="sec"><h4>WINGIS-Baubereiche &amp; Tätigkeiten</h4><table class="tt" id="sTab"></table></div>
+  <div class="sec"><h4 id="sFh">Bauteile</h4><div id="sList"></div></div>
+ </aside>
+</div>
+
+<script>
+/* ===================== Bauteilgruppen (IFC-Klasse + PredefinedType) ===================== */
+var GROUPS = [
+ ["IFCSLAB","ROOF","Dach (Dachdecke)"],["IFCSLAB","BASESLAB","Bodenplatte"],["IFCSLAB","LANDING","Podest"],["IFCSLAB","","Decke"],
+ ["IFCROOF","","Dach"],
+ ["IFCCOVERING","FLOORING","Bodenbelag"],["IFCCOVERING","CLADDING","Wandbekleidung"],["IFCCOVERING","CEILING","Deckenbekleidung"],
+ ["IFCCOVERING","INSULATION","Dämmung"],["IFCCOVERING","ROOFING","Dachbelag"],["IFCCOVERING","MEMBRANE","Abdichtung"],["IFCCOVERING","","Bekleidung"],
+ ["IFCWALL","","Wand"],["IFCWALLSTANDARDCASE","","Wand"],["IFCCURTAINWALL","","Fassade"],
+ ["IFCDOOR","GATE","Tor"],["IFCDOOR","","Tür"],["IFCWINDOW","","Fenster"],
+ ["IFCSTAIR","","Treppe"],["IFCSTAIRFLIGHT","","Treppenlauf"],["IFCRAMP","","Rampe"],["IFCRAMPFLIGHT","","Rampenlauf"],
+ ["IFCCOLUMN","","Stütze"],["IFCBEAM","","Träger"],["IFCMEMBER","","Profil"],["IFCPLATE","","Platte"],
+ ["IFCFOOTING","","Fundament"],["IFCPILE","","Pfahl"],["IFCRAILING","","Geländer"],
+ ["IFCPIPESEGMENT","","Rohr"],["IFCPIPEFITTING","","Rohrformteil"],["IFCDUCTSEGMENT","","Kanal"],
+ ["IFCCHIMNEY","","Schornstein"],["IFCBUILDINGELEMENTPROXY","","Proxy"]
+];
+var PHASE_ORDER = ["Neubau","Bestand/Sanierung","Betrieb"];
+var WINGIS = "https://wingisonline.de/";
+
+function nv(v){v=(v==null?"":String(v)).trim();return (v==="null"||v==="-")?"":v;}
+function normEnum(v){var s=nv(v).replace(/^\.+|\.+$/g,"").toUpperCase();return (s==="NOTDEFINED"||s==="USERDEFINED"||s==="NONE")?"":s;}
+function groupOf(typ,pdt){
+ var t=normEnum(typ),p=normEnum(pdt),best=null;
+ for(var i=0;i<GROUPS.length;i++){var g=GROUPS[i];if(g[0]!==t)continue;if(g[1]===p){best=g;break;}if(g[1]===""&&!best)best=g;}
+ var name=best?best[2]:(nv(typ)||"Unbekanntes Bauteil");
+ var ifc=(nv(typ)||"?")+(p?" · "+p:"");
+ var key=(t==="IFCWALLSTANDARDCASE"?"IFCWALL":t)+"|"+((best&&best[1])||"");
+ return {key:key,name:name,ifc:ifc};
+}
+
+/* ===================== Beispieldaten (Struktur wie Pruefbericht_CSV_Export v1.6) ===================== */
+var SAMPLE = [
+"Testprojekt;VDC Manager 4.2;AWF2;14.12.2026;;;;;;;;",
+"KeyWordId;Anwendungsfall;Material-Rohwert;Materialkategorie;WINGIS Baubereich;WINGIS Ebene;Phase;Geschoss;Bauteil (ifcType);Typ (ifcPredefinedType);GUID;Fläche [m2]",
+"Decke;AWF2;Stahlbeton;Beton;Maurer- und Betonbauhandwerk;Beton | Betrontrennmittel/Schalöle | Chemische Dübel | Sägen, Schleifen, Bohren, Stemmen;Neubau;EG-OKRFB_GH;IfcSlab;FLOOR;1uX9$TA9HCygT_t_lXB3XZ;51,7",
+"Decke;AWF2;Stahlbeton;Beton;Maurer- und Betonbauhandwerk;Beton | Betrontrennmittel/Schalöle | Chemische Dübel | Sägen, Schleifen, Bohren, Stemmen;Neubau;OG.01-OKFFB_GH;IfcSlab;FLOOR;1uX9$TA9HCygT_t_lXB3Ya;85,0",
+"Decke;AWF2;Vollholzdecke;Holzdecke;Zimmerer-Handwerk;(Ebene 1);Neubau;OG.02-OKFFB_GH;IfcSlab;FLOOR;0$SUA4939D7AHImeJtoE11;118,3",
+"Dach (Dachdecke);AWF2;\"Stahlbeton; EPS\";Beton;Maurer- und Betonbauhandwerk;Beton | Betrontrennmittel/Schalöle | Chemische Dübel | Sägen, Schleifen, Bohren, Stemmen;Neubau;DA-OKRFB_GH;IfcSlab;ROOF;2kQ6Ehprn4cf63ljs5fP01;99,55",
+"Dach (Dachdecke);AWF2;\"Stahlbeton; EPS\";Dämmung;Dachdecker-Handwerk;Dachdämmung;Neubau;DA-OKRFB_GH;IfcSlab;ROOF;2kQ6Ehprn4cf63ljs5fP01;99,55",
+"Dach;AWF2;\"Konstruktionsholz; Mineralwolle\";Konstruktionsholz;Dachdecker-Handwerk;Steildach;Neubau;DA-OKRFB_GH;IfcRoof;;1kQ6Ehprn4cf63ljs5fPUH;129,0",
+"Dach;AWF2;\"Konstruktionsholz; Mineralwolle\";Dämmung;Dachdecker-Handwerk;Dachdämmung;Neubau;DA-OKRFB_GH;IfcRoof;;1kQ6Ehprn4cf63ljs5fPUH;129,0",
+"Bodenplatte;AWF2;Ortbeton - bewehrt;Beton;Maurer- und Betonbauhandwerk;Beton | Betrontrennmittel/Schalöle | Chemische Dübel | Sägen, Schleifen, Bohren, Stemmen;Neubau;UG-UKRD_GH;IfcSlab;BASESLAB;3Rt5xq0Lf9Bv0bKq3m2m11;182,0",
+"Bodenbelag;AWF2;Teppich;Elastischer Bodenbelag;Bodenleger-Handwerk;Grundieren/Kleben | Vorbehandeln;Neubau;OG.01-OKFFB_GH;IfcCovering;FLOORING;1uX9$TA9HCygT_t_lXB3Z0;17,9",
+"Bodenbelag;AWF2;Fliesen;Fliesen;Bodenleger-Handwerk;Fliesenarbeiten | Vorbehandeln;Neubau;EG-OKRFB_GH;IfcCovering;FLOORING;1uX9$TA9HCygT_t_lXB3Z7;29,0",
+"Wand;AWF2;\"01_Außenputz; Luftflächen; 00_Dämmung; 00_Kalksandstein; 00_Innenputz\";Putz / Spachtel;Maler- und Lackierarbeiten;Mineralische Spachtelmassen;Neubau;EG-OKRFB_GH;IfcWallStandardCase;;0$gZjlgO91jQVMCwa6zI0y;8,26",
+"Wand;AWF2;\"01_Außenputz; Luftflächen; 00_Dämmung; 00_Kalksandstein; 00_Innenputz\";Dämmung;Maler- und Lackierarbeiten;Dämmung und Wandbelagsarbeiten;Neubau;EG-OKRFB_GH;IfcWallStandardCase;;0$gZjlgO91jQVMCwa6zI0y;8,26",
+"Wand;AWF2;\"01_Außenputz; Luftflächen; 00_Dämmung; 00_Kalksandstein; 00_Innenputz\";Mauerwerk;Maurer- und Betonbauhandwerk;Zementprodukte | Chemische Dübel | Sägen, Schleifen, Bohren, Stemmen;Neubau;EG-OKRFB_GH;IfcWallStandardCase;;0$gZjlgO91jQVMCwa6zI0y;8,26",
+"Wand;AWF2;\"00_Gips-Karton; 00_Dämmung; 00_Gips-Karton\";Trockenbau;Trockenbauarbeiten;Ständerwerk und Unterkonstruktion | Beplankung und Zuschnitt | Fugen- und Spachtelarbeiten | Dämmung einlegen (Montage) | Brandschutz- und Schallschutzausbau;Neubau;OG.01-OKFFB_GH;IfcWallStandardCase;;2Fh8sTqk1Dkw6hK9P0aA01;16,03",
+"Wand;AWF2;\"00_Gips-Karton; 00_Dämmung; 00_Gips-Karton\";Dämmung;Trockenbauarbeiten;Dämmung einlegen (Montage);Neubau;OG.01-OKFFB_GH;IfcWallStandardCase;;2Fh8sTqk1Dkw6hK9P0aA01;16,03",
+"Wand;AWF2;\"00_Gips-Karton; 00_Dämmung; 00_Gips-Karton\";Trockenbau;Trockenbauarbeiten;Ständerwerk und Unterkonstruktion | Beplankung und Zuschnitt | Fugen- und Spachtelarbeiten | Dämmung einlegen (Montage) | Brandschutz- und Schallschutzausbau;Neubau;OG.02-OKFFB_GH;IfcWallStandardCase;;2Fh8sTqk1Dkw6hK9P0aA02;23,8",
+"Wand;AWF2;Wand;null;null;FAILED: FAILED-WERKSTOFF - Wand nur mit unspezifischer Materialangabe (Wand) - keine Auswertung;Neubau;EG-UKRD_GH;IfcWall;;31ZPMi_95D1xeCSswaLKlE;10,36",
+"Fassade;AWF2;\"Glas - Isolierverglasung Schwarz; Aluminium\";Glas / Verglasung;Glaser- und Fensterbauarbeiten;Verglasungsarbeiten;Neubau;EG-OKRFB_GH;IfcCurtainWall;;337JvbMK5E2vZpspIzDJj8;36,61",
+"Fassade;AWF2;\"Glas - Isolierverglasung Schwarz; Aluminium\";Metall;Stahl- und Metallbau;Korrosionsschutz | Schweißen, Löten, Zuschnitt und mechanische Bearbeitung;Neubau;EG-OKRFB_GH;IfcCurtainWall;;337JvbMK5E2vZpspIzDJj8;36,61",
+"Fenster;AWF2;\"Kunststoff - grau; Glas - Isolierverglasung klar\";Kunststoff;Glaser- und Fensterbauarbeiten;Fenster- und Türmontage (Anschlussfugen);Neubau;OG.01-OKFFB_GH;IfcWindow;;0Wk1ShPdD0lBa3tTt0qA11;4,6",
+"Fenster;AWF2;\"Kunststoff - grau; Glas - Isolierverglasung klar\";Glas / Verglasung;Glaser- und Fensterbauarbeiten;Verglasungsarbeiten | Fenster- und Türmontage (Anschlussfugen);Neubau;OG.01-OKFFB_GH;IfcWindow;;0Wk1ShPdD0lBa3tTt0qA11;4,6",
+"Fenster;AWF2;\"Kunststoff - grau; Glas - Isolierverglasung klar\";Kunststoff;Glaser- und Fensterbauarbeiten;Fenster- und Türmontage (Anschlussfugen);Neubau;OG.02-OKFFB_GH;IfcWindow;;0Wk1ShPdD0lBa3tTt0qA12;2,04",
+"Fenster;AWF2;\"Kunststoff - grau; Glas - Isolierverglasung klar\";Glas / Verglasung;Glaser- und Fensterbauarbeiten;Verglasungsarbeiten | Fenster- und Türmontage (Anschlussfugen);Neubau;OG.02-OKFFB_GH;IfcWindow;;0Wk1ShPdD0lBa3tTt0qA12;2,04",
+"Tür;AWF2;\"Holz - generisch; Metall - Edelstahl satiniert\";Holz;Zimmerer-Handwerk;Holzschutz;Annahme Neubau;EG-UKRD_GH;IfcDoor;;3zw9LU8XfDzw1ROnwPCTZi;2,94",
+"Träger;AWF2;Metall - Baustahl S235;Stahl / Edelstahl;Stahl- und Metallbau;Schweißen, Löten, Zuschnitt und mechanische Bearbeitung | Korrosionsschutz | Montage und Befestigung;Neubau;DA-OKRFB_GH;IfcBeam;;0$SUA4939D7AHImeJtoEcJ;8,0",
+"Geländer;AWF2;Metall - Edelstahl gebürstet;Stahl / Edelstahl;Stahl- und Metallbau;Schweißen, Löten, Zuschnitt und mechanische Bearbeitung | Korrosionsschutz | Montage und Befestigung;Neubau;AT_UK;IfcRailing;;1yA2c8rS0Fqf8b9x0Lm9Z1;3,48",
+"Dachbelag;AWF2;Kies;null;null;FAILED: FAILED-MATERIAL - Nicht vollstaendig zuordenbare Materialangabe: Kies;Neubau;DA-OKRFB_GH;IfcCovering;ROOFING;2bB7Dd1Ee2Ff3Gg4Hh5Ii6;55,55",
+"Stütze;AWF2;Stahlbeton;Beton;Maurer- und Betonbauhandwerk;Chemische Dübel | Abbrucharbeiten | Sägen, Schleifen, Bohren, Stemmen;Bestand/Sanierung;UG-OKRFB_GH;IfcColumn;;0aB1cD2eF3gH4iJ5kL6mN7;3,45",
+"Stütze;AWF2;Stahlbeton;Beton;Maurer- und Betonbauhandwerk;Chemische Dübel | Abbrucharbeiten | Sägen, Schleifen, Bohren, Stemmen;Bestand/Sanierung;UG-OKRFB_GH;IfcColumn;;0aB1cD2eF3gH4iJ5kL6mN8;5,3",
+"Decke;AWF2;Stahlbeton;Beton;Maurer- und Betonbauhandwerk;Chemische Dübel | Abbrucharbeiten | Sägen, Schleifen, Bohren, Stemmen;Bestand/Sanierung;UG-OKRFB_GH;IfcSlab;FLOOR;1pQ2rS3tU4vW5xY6zA7bC8;114,7",
+"Wand;AWF2;\"01_Außenputz; 00_Kalksandstein; 00_Innenputz\";Putz / Spachtel;Maler- und Lackierarbeiten;Abbrucharbeiten | Mineralische Spachtelmassen | Asbesthaltige (krebserzeugende) Putze, Kleber, Kitte und Spachtelmassen;Bestand/Sanierung;UG-OKRFB_GH;IfcWall;;2xY9wV8uT7sR6qP5oN4mL3;10,99",
+"Wand;AWF2;\"01_Außenputz; 00_Kalksandstein; 00_Innenputz\";Mauerwerk;Maurer- und Betonbauhandwerk;Chemische Dübel | Abbrucharbeiten | Sägen, Schleifen, Bohren, Stemmen;Bestand/Sanierung;UG-OKRFB_GH;IfcWall;;2xY9wV8uT7sR6qP5oN4mL3;10,99",
+"Treppenlauf;AWF2;Metall - Baustahl S235;Stahl / Edelstahl;Stahl- und Metallbau;Rückbau/Sanierung;Bestand/Sanierung;AT_UK;IfcStairFlight;;3aS4dF5gH6jK7lZ8xC9vB0;8,48",
+"Treppenlauf;AWF2;Metall - Baustahl S235;Stahl / Edelstahl;Abbeizen, Entschichtungsarbeiten;Lösungsmittelbasierte Abbeizen | Mechanische Abbeizen;Bestand/Sanierung;AT_UK;IfcStairFlight;;3aS4dF5gH6jK7lZ8xC9vB0;8,48",
+"Bodenbelag;AWF2;Fliesen;Fliesen;Bodenleger-Handwerk;Fugenarbeit;Betrieb;EG-OKRFB_GH;IfcCovering;FLOORING;0zZ1yY2xX3wW4vV5uU6tT7;35,9",
+"Bodenbelag;AWF2;Fliesen;Fliesen;Gebäudereiniger-Handwerk;Unterhaltsreinigung;Betrieb;EG-OKRFB_GH;IfcCovering;FLOORING;0zZ1yY2xX3wW4vV5uU6tT7;35,9",
+"Fassade;AWF2;Glas - klar;Glas / Verglasung;Gebäudereiniger-Handwerk;Glasreinigung;Betrieb;OG.01-OKFFB_GH;IfcCurtainWall;;1gG2hH3iI4jJ5kK6lL7mM8;27,73"
+].join("\n");
+
+/* ===================== CSV-Import ===================== */
+function parseCSV(text){
+ text=text.replace(/^\uFEFF/,"");var rows=[],row=[],cur="",q=false;
+ for(var i=0;i<text.length;i++){var c=text[i];
+  if(q){if(c==='"'){if(text[i+1]==='"'){cur+='"';i++;}else q=false;}else cur+=c;}
+  else if(c==='"')q=true; else if(c===';'){row.push(cur);cur="";}
+  else if(c==='\n'||c==='\r'){if(c==='\r'&&text[i+1]==='\n')i++;row.push(cur);cur="";if(row.join("").trim()!=="")rows.push(row);row=[];}
+  else cur+=c;}
+ row.push(cur);if(row.join("").trim()!=="")rows.push(row);return rows;
+}
+var DATA={items:[], demo:false};
+var LEGACY_CATEGORIES = {"Beton / Stahlbeton": "Beton", "Holzdecke (Vollholz, Massivholz)": "Holzdecke", "EPS / XPS (Polystyrol)": "Dämmung", "Konstruktionsholz (Sparren, Balken, BSH)": "Konstruktionsholz", "Mineralwolle (Glas-/Steinwolle)": "Dämmung", "Teppichboden": "Elastischer Bodenbelag", "Fliesen / Keramik / Feinsteinzeug": "Fliesen", "Putz / Spachtel (mineralisch)": "Putz / Spachtel", "Dämmung unspezifisch": "Dämmung", "Mauerwerk (Kalksandstein, Ziegel)": "Mauerwerk", "Gipskarton / Gipsfaser": "Trockenbau", "Aluminium / Zink / Kupfer": "Metall", "Kunststoff (Fensterprofil, Rohr)": "Kunststoff"};
+var areaFormat=new Intl.NumberFormat("de-DE",{minimumFractionDigits:2,maximumFractionDigits:2});
+function parseArea(value){
+ var t=nv(value).replace(/\s*(?:m²|m2|m\^2)$/i,"").trim();
+ if(t.indexOf(",")>=0)t=t.replace(/\./g,"").replace(",",".");
+ return /^\d+(?:\.\d+)?$/.test(t)&&isFinite(Number(t))?Number(t):null;
+}
+function showArea(n){return n===null?"–":areaFormat.format(n)+" m²";}
+function sumArea(areas){var total=0,count=0;Object.keys(areas).forEach(function(k){if(areas[k]!==null){total+=areas[k];count++;}});return count?total:null;}
+function keepArea(bucket,key,n){if(!Object.prototype.hasOwnProperty.call(bucket,key)||bucket[key]===null)bucket[key]=n;}
+function categoryName(cat){return Object.prototype.hasOwnProperty.call(LEGACY_CATEGORIES,cat)?LEGACY_CATEGORIES[cat]:cat;}
+function load(text,demo){
+ var rows=parseCSV(text);if(rows.length<2){alert("Keine gültige CSV.");return;}
+ var h=rows[1].map(function(x){return x.trim();});
+ function ix(name){for(var i=0;i<h.length;i++)if(h[i].toLowerCase().indexOf(name)===0)return i;return -1;}
+ var I={kw:ix("keyword"),raw:ix("material-rohwert"),cat:ix("materialkategorie"),bb:ix("wingis baubereich"),eb:ix("wingis ebene"),
+        ph:ix("phase"),st:ix("geschoss"),typ:ix("bauteil"),pdt:ix("typ"),guid:ix("guid"),qty:ix("fläche")>=0?ix("fläche"):ix("menge")};
+ DATA.items=[];DATA.demo=demo===true;
+ for(var r=2;r<rows.length;r++){var x=rows[r];function g(k){return I[k]<0?"":nv(x[I[k]]);}
+  var phRaw=g("ph"),ann=/annahme/i.test(phRaw),ph=ann?"Neubau":(phRaw||"Neubau");
+  var eb=g("eb"),failed=/^FAILED/i.test(eb);
+  var grp=groupOf(g("typ"),g("pdt"));
+  DATA.items.push({ph:ph,ann:ann,st:g("st")||"–",grp:grp,cat:failed?"Nicht zuordenbar":(categoryName(g("cat"))||"(keine Materialangabe)"),
+   bb:failed?"":g("bb"),eb:failed?eb.replace(/^FAILED:\s*/i,""):eb,failed:failed,raw:g("raw"),guid:g("guid")||"–",qty:parseArea(g("qty")),key:g("guid")||("@row"+r),typ:g("typ"),pdt:g("pdt")});
+ }
+ buildFilters();render();closeSide();
+}
+document.getElementById("file").addEventListener("change",function(e){var f=e.target.files[0];if(!f)return;
+ var rd=new FileReader();rd.onload=function(){load(rd.result);};rd.readAsText(f,"utf-8");});
+
+/* ===================== Aggregation ===================== */
+function fv(id){return document.getElementById(id).value;}
+function filtered(){var p=fv("fPh"),s=fv("fSt"),g=fv("fGr"),b=fv("fBb");
+ return DATA.items.filter(function(it){return (!p||it.ph===p)&&(!s||it.st===s)&&(!g||it.grp.name===g)&&(!b||it.bb===b);});}
+function build(items){
+ var T={};
+ items.forEach(function(it){
+  var P=T[it.ph]||(T[it.ph]={name:it.ph,groups:{},guids:Object.create(null),ann:0});
+  var G=P.groups[it.grp.key]||(P.groups[it.grp.key]={grp:it.grp,cats:Object.create(null),guids:Object.create(null)});
+  var C=G.cats[it.cat]||(G.cats[it.cat]={name:it.cat,failed:it.failed,bbs:Object.create(null),parts:Object.create(null),areas:Object.create(null),ann:0});
+  keepArea(P.guids,it.key,it.qty);keepArea(G.guids,it.key,it.qty);keepArea(C.areas,it.key,it.qty);
+  if(it.bb){var B=C.bbs[it.bb]||(C.bbs[it.bb]=[]);it.eb.split("|").forEach(function(e){e=e.trim();if(e&&B.indexOf(e)<0)B.push(e);});}
+  else if(it.failed){var F=C.bbs["__fail"]||(C.bbs["__fail"]=[]);if(F.indexOf(it.eb)<0)F.push(it.eb);}
+  if(!C.parts[it.key]){C.parts[it.key]={guid:it.guid,st:it.st,raw:it.raw,qty:it.qty,ann:it.ann,typ:it.typ,pdt:it.pdt};if(it.ann)C.ann++;}else if(C.parts[it.key].qty===null){C.parts[it.key].qty=it.qty;}
+ });
+ return T;
+}
+function cnt(o){return Object.keys(o).length;}
+function esc(s){return String(s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c];});}
+function chips(bbs){var k=Object.keys(bbs).filter(function(x){return x!=="__fail";});
+ if(!k.length)return bbs.__fail?'<span class="badge f">FAILED</span>':"–";
+ var h=k.slice(0,2).map(function(b){return '<span class="chip'+(b==="WINGIS-Startseite"?" web":"")+'">'+esc(b)+'</span>';}).join("");
+ if(k.length>2)h+='<span class="plus">+'+(k.length-2)+'</span>';return h;}
+
+var CUR=null,TREE=null;
+function render(){
+ var items=filtered();TREE=build(items);
+ var allG=Object.create(null);items.forEach(function(i){allG[i.key]=1;});
+ document.getElementById("kpiN").textContent=cnt(allG);
+ var nCat=0;Object.keys(TREE).forEach(function(p){Object.keys(TREE[p].groups).forEach(function(g){nCat+=cnt(TREE[p].groups[g].cats);});});
+ document.getElementById("cnt").innerHTML="<b>"+cnt(allG)+"</b> Bauteile · <b>"+nCat+"</b> Materialkategorien · "+items.length+" Berichtszeilen"+(DATA.demo?" · Flächen: Beispielwerte":"");
+ var phs=Object.keys(TREE).sort(function(a,b){return (PHASE_ORDER.indexOf(a)+99*(PHASE_ORDER.indexOf(a)<0))-(PHASE_ORDER.indexOf(b)+99*(PHASE_ORDER.indexOf(b)<0));});
+ if(!phs.length){document.getElementById("tree").innerHTML='<div class="empty">Keine Einträge für die gewählten Filter.</div>';return;}
+ var h="";
+ phs.forEach(function(pn){var P=TREE[pn];
+  var gk=Object.keys(P.groups).sort(function(a,b){return P.groups[a].grp.name.localeCompare(P.groups[b].grp.name,"de");});
+  h+='<details open><summary class="r ph ok"><div class="c1" style="padding-left:24px"><span class="cv" style="left:2px"></span><div class="t">'+esc(pn)+'</div><div class="sub">'+gk.length+' Bauteilgruppen · Ausgaben gemäß Phase</div></div><div class="n">'+cnt(P.guids)+'</div><div class="n">'+showArea(sumArea(P.guids))+'</div><div></div><div></div></summary>';
+  gk.forEach(function(k){var G=P.groups[k];
+   var ck=Object.keys(G.cats).sort(function(a,b){var fa=G.cats[a].failed,fb=G.cats[b].failed;return fa!==fb?(fa?1:-1):a.localeCompare(b,"de");});
+   var anyF=ck.some(function(c){return G.cats[c].failed;});
+   h+='<details open><summary class="r grp '+(anyF?"warn":"ok")+'"><div class="c1" style="padding-left:52px"><span class="cv" style="left:30px"></span><div class="t">'+esc(G.grp.name)+'<span class="ifc">'+esc(G.grp.ifc)+'</span></div><div class="sub">'+ck.length+' Materialkategorien</div></div><div class="n">'+cnt(G.guids)+'</div><div class="n">'+showArea(sumArea(G.guids))+'</div><div></div><div></div></summary>';
+   ck.forEach(function(cn){var C=G.cats[cn],id=[pn,k,cn].join("§");
+    h+='<div class="r cat '+(C.failed?"fail":"ok")+'"><div class="c1" style="padding-left:80px"><div class="t">'+esc(cn)+(C.ann?'<span class="badge ann">Phase angenommen</span>':"")+'</div></div><div class="n">'+cnt(C.parts)+'</div><div class="n">'+showArea(sumArea(C.areas))+'</div><div>'+chips(C.bbs)+'</div><div><button class="btn" data-id="'+esc(id)+'" onclick="openSide(this.dataset.id)">Details ›</button></div></div>';
+   });
+   h+='</details>';
+  });
+  h+='</details>';
+ });
+ document.getElementById("tree").innerHTML=h;
+ document.getElementById("tog").textContent="Alle einklappen";
+}
+
+/* ===================== Detailpanel ===================== */
+function openSide(id){var a=id.split("§"),P=TREE[a[0]],G=P&&P.groups[a[1]],C=G&&G.cats[a[2]];if(!C)return;CUR=id;
+ document.getElementById("sPh").textContent=a[0];
+ document.getElementById("sT").textContent=C.name;
+ document.getElementById("sS").innerHTML=esc(G.grp.name)+' <span class="ifc">'+esc(G.grp.ifc)+'</span>';
+ var t='<tr><th>Baubereich / Tätigkeit</th></tr>',keys=Object.keys(C.bbs);
+ if(!keys.length)t+='<tr class="eb"><td>–</td></tr>';
+ keys.forEach(function(b){
+  if(b==="__fail"){t+='<tr class="bb"><td style="background:#F9DEDC;color:#B3261E">Keine WINGIS-Zuordnung</td></tr>';C.bbs[b].forEach(function(e){t+='<tr class="eb"><td>'+esc(e)+'</td></tr>';});return;}
+  t+='<tr class="bb"><td><a href="'+WINGIS+'" target="_blank" rel="noopener">'+esc(b)+'</a></td></tr>';
+  C.bbs[b].forEach(function(e){t+='<tr class="eb"><td>'+esc(e)+'</td></tr>';});
+ });
+ document.getElementById("sTab").innerHTML=t;
+ var parts=Object.keys(C.parts).map(function(g){return C.parts[g];});
+ document.getElementById("sFh").textContent="Einzelne Bauteile ("+parts.length+")";
+ document.getElementById("sList").innerHTML=parts.map(function(p,i){
+  return '<div class="fs'+(C.failed?" f":"")+'"><div class="row1"><span>'+(i+1)+' · '+esc(p.st)+(p.ann?' · Phase angenommen':'')+'</span><span>Fläche: '+showArea(p.qty)+'</span></div>'+
+   '<div class="mat">Material: '+esc(p.raw||"–")+'</div><div class="guid">GUID '+esc(p.guid)+'</div></div>';}).join("");
+ document.getElementById("side").classList.add("open");
+}
+function closeSide(){document.getElementById("side").classList.remove("open");CUR=null;}
+
+/* ===================== Filter ===================== */
+function fill(id,vals,all){var s=document.getElementById(id),cur=s.value;
+ s.innerHTML='<option value="">'+all+'</option>'+vals.map(function(v){return '<option>'+esc(v)+'</option>';}).join("");
+ if(vals.indexOf(cur)>=0)s.value=cur;}
+function uniq(f){var o={};DATA.items.forEach(function(i){var v=f(i);if(v)o[v]=1;});return Object.keys(o).sort(function(a,b){return a.localeCompare(b,"de");});}
+function buildFilters(){
+ fill("fPh",PHASE_ORDER.filter(function(p){return DATA.items.some(function(i){return i.ph===p;});}),"Alle");
+ fill("fSt",uniq(function(i){return i.st;}),"Alle");
+ fill("fGr",uniq(function(i){return i.grp.name;}),"Alle");
+ fill("fBb",uniq(function(i){return i.bb;}),"Alle");
+}
+["fPh","fSt","fGr","fBb"].forEach(function(id){document.getElementById(id).addEventListener("change",function(){render();closeSide();});});
+function resetF(){["fPh","fSt","fGr","fBb"].forEach(function(id){document.getElementById(id).value="";});render();closeSide();}
+function toggleAll(){var ds=document.querySelectorAll("#tree details"),open=document.getElementById("tog").textContent==="Alle einklappen";
+ ds.forEach(function(d){d.open=!open;});document.getElementById("tog").textContent=open?"Alle ausklappen":"Alle einklappen";}
+
+load(SAMPLE,true);
+</script>
+</body>
+</html>
