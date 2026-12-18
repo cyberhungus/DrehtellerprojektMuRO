@@ -141,6 +141,31 @@ let debugOpen = false;
 let infoVisible = false;         // model position/rotation overlay (shown in D mode)
 const debugRows = [];                        // { input, val, getValue }
 const debugColors = [];                     // { input, val, getHex } — light color pickers
+const debugChecks = [];                     // { cb, getValue } — checkbox rows, refreshed with the panel
+const lightLocks = {key: false, fill: false, sun2: false};   // lights excluded from randomising
+let lightsBeforeRandomise = null;            // snapshot for "Undo"
+
+// Environment colours (debug panel): sky = background + fog, ground = the Grundfläche meshes.
+const envColors = {sky: BG_COLOR, ground: GROUND_COLOR};
+const groundMeshes = new Set();
+
+// Colour group assignment (debug): bodyKey -> 'gf_…' group. Saved in the debug state.
+// A body is identified by its Rhino object id (fallback: child-index path in the model file).
+const colorAssign = {};
+const bodyMeshes = new Map();                // bodyKey -> Set<Mesh>   (built after loading)
+const assignedMeshes = new Map();            // Mesh -> group          (derived from colorAssign)
+const assignTinted = new Set();              // meshes tinted by an assignment (restored on re-tint)
+let pickedBodyKey = null;                    // body picked by the last debug click
+let pickedMesh = null;                       // the mesh that was actually clicked
+let pickedInfoEl = null;                     // info text in the debug panel
+const debugHidden = new Set();               // meshes hidden through the debug panel (temporary, not saved)
+let hiddenInfoEl = null;                     // "hidden meshes: n" text in the debug panel
+let hazardBodies = null;                     // [{box, meshes}] blue Absturz bodies (lazy, see getHazardBodies)
+let simEncoderStep = 5;                      // degrees per simulated encoder step (keys X / Y, debug panel)
+let encoderOffsetDeg = 0;                    // added to every encoder angle (Python value) – debug slider, saved
+let camOrbitDeg = 0;                         // camera orbit around the model (keys C / V, debug slider, saved)
+let camOrbitStep = 5;                        // degrees per C / V key press
+const _orbV = new THREE.Vector3();
 const debugCam = {azimuth: 0, elevation: 0, distance: 10};
 const debugMove = {speed: 5};                // fly speed (scene units / second)
 const moveKeys = new Set();                  // currently held fly-keys
@@ -162,6 +187,25 @@ const GF_DEFAULTS = (() => {
     return out;
 })();
 
+// Gefahrstoffe popup colours: custom overrides set in the debug panel (partName -> '#rrggbb').
+// Without an override the popup uses the building colour, darkened by GF_POPUP_DARKEN.
+const gfPopupColors = {};
+const GF_POPUP_DARKEN = 0.2;                 // 0 = same as the building, 1 = black
+let infoBoxDef = null;                       // definition of the open info box (to re-render it live)
+
+function gfBuildingColor(key) {
+    return gfColors[key] ?? GF_DEFAULTS[key] ?? '#4fb3f5';
+}
+
+function gfPopupColor(key) {
+    return gfPopupColors[key] ?? darkenHex(gfBuildingColor(key), GF_POPUP_DARKEN);
+}
+
+// Re-renders an open Gefahrstoffe popup, so debug colour changes show up immediately.
+function refreshOpenInfoBox() {
+    if (infoBoxOpen && infoBoxDef && Array.isArray(infoBoxDef.items)) openInfoBox(infoBoxDef);
+}
+
 
 // Page shown in the website overlay (btn-web). Relative, so it works on localhost and 127.0.0.1 alike.
 const WEBSITE_URL = '/mirror/bim-safety-check/';
@@ -173,9 +217,13 @@ function reapplyTint() {
 }
 
 function logGfColors() {
-    const lines = Object.keys(GF_DEFAULTS)
-        .map((k) => `    ${k.replace('gf_', '')}: '${gfColors[k] ?? GF_DEFAULTS[k]}',`);
-    const text = 'const GF = {\n' + lines.join('\n') + '\n};';
+    const keys = Object.keys(GF_DEFAULTS);
+    const lines = keys
+        .map((k) => `    ${k.replace('gf_', '')}: '${gfBuildingColor(k)}',`);
+    const popupLines = keys
+        .map((k) => `    ${k.replace('gf_', '')}: '${gfPopupColor(k)}',`);
+    const text = 'const GF = {\n' + lines.join('\n') + '\n};\n\n' +
+        'const GF_POPUP = {\n' + popupLines.join('\n') + '\n};';
     console.log(text);
     navigator.clipboard?.writeText(text).catch(() => {});
 }
@@ -225,6 +273,7 @@ const SMILEY_SVG =
 //addGroundPlane();
 
     indexParts();
+    indexBodies();             // bodies for the debug colour-group assignment
     buildHotspots();
     snapHazardMarkers();
 
@@ -269,7 +318,9 @@ function initRenderer() {
     renderer = new THREE.WebGLRenderer({antialias: true});
     renderer.setPixelRatio(window.devicePixelRatio);
     renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;   // smoother edges, hides remaining acne
+    // PCF (not PCFSoft): only PCF honours light.shadow.radius, which is what softens the edges
+    // (and what the debug "blur" sliders change). PCFSoft ignores the radius.
+    renderer.shadowMap.type = THREE.PCFShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;   // as in the old version: filmic contrast curve
     renderer.toneMappingExposure = 0.9;
     stageEl.prepend(renderer.domElement);
@@ -291,7 +342,7 @@ function initRenderer() {
     keyLight.shadow.mapSize.set(4096, 4096);
     keyLight.shadow.bias = -0.0003;
     keyLight.shadow.normalBias = 0.015;              // was 0.06: lets shadows reach into narrow openings
-    keyLight.shadow.radius = 2;
+    keyLight.shadow.radius = 4;                      // edge softness (was 2)
     scene.add(keyLight, keyLight.target);
 
     // Fill: casts a (softer) shadow too, from the shaded side
@@ -301,7 +352,7 @@ function initRenderer() {
     fillLight.shadow.mapSize.set(2048, 2048);        // half the key resolution: cheaper, fill shadows are soft anyway
     fillLight.shadow.bias = -0.0003;
     fillLight.shadow.normalBias = 0.015;
-    fillLight.shadow.radius = 3;
+    fillLight.shadow.radius = 6;                     // was 3
     scene.add(fillLight, fillLight.target);          // target must be in the scene to take effect
 
     // Sun 2: from the other side and lower, so its shadows cross the first sun's.
@@ -311,7 +362,7 @@ function initRenderer() {
     sun2Light.shadow.mapSize.set(4096, 4096);
     sun2Light.shadow.bias = -0.0003;
     sun2Light.shadow.normalBias = 0.015;
-    sun2Light.shadow.radius = 2;
+    sun2Light.shadow.radius = 4;                     // was 2
     scene.add(sun2Light, sun2Light.target);
 
 
@@ -357,9 +408,21 @@ function applyRotationPivot() {
 
 function fitShadowCameras() {
     modelRoot.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(modelRoot);
+
+    // Fit to the building only. The Grundfläche is huge; including it would spread the
+    // shadow map so thin that the ground shows stripes and blocky shadows.
+    const box = new THREE.Box3();
+    const tmpBox = new THREE.Box3();
+    modelRoot.traverse((n) => {
+        if (!n.isMesh || n.userData.isSafetyNet) return;
+        const label = layerInfo.get(n.userData.layerKey)?.label ?? '';
+        if (/grundfl.{1,3}che/i.test(label)) return;       // skip the ground
+        box.union(tmpBox.setFromObject(n));
+    });
+    if (box.isEmpty()) box.setFromObject(modelRoot);       // fallback: no layers found
     const c = box.getCenter(new THREE.Vector3());
     const R = box.getSize(new THREE.Vector3()).length() / 2;   // sphere around the model: covers every table rotation
+    console.log(`[shadow] R=${R.toFixed(2)}  texel=${((2 * R) / 4096).toFixed(4)}`);
 
     // All lights: placed at distance 2R from the model centre, aiming at it,
     // with a shadow frustum that covers the whole model sphere.
@@ -375,6 +438,9 @@ function fitShadowCameras() {
             near: Math.max(d - R, 0.1), far: d + R,
         });
         light.shadow.camera.updateProjectionMatrix();
+
+        // normalBias tied to the texel size (2 texels) instead of a hard-coded number
+        light.shadow.normalBias = 2 * ((2 * R) / light.shadow.mapSize.width);
     });
 
     // "Reset to defaults" in the debug panel must restore these fitted positions
@@ -577,8 +643,9 @@ function registerLayers(root, modelId) {
         // ----------------------------------------------------
         if (info.label && /grundfl.{1,3}che/i.test(info.label)) {
             node.material = Array.isArray(node.material)
-                ? node.material.map((m) => { const c = m.clone(); c.color.set(GROUND_COLOR); return c; })
-                : (() => { const c = node.material.clone(); c.color.set(GROUND_COLOR); return c; })();
+                ? node.material.map((m) => { const c = m.clone(); c.color.set(envColors.ground); return c; })
+                : (() => { const c = node.material.clone(); c.color.set(envColors.ground); return c; })();
+            groundMeshes.add(node);          // so the debug colour picker can recolour it later
         }
 
         // ----------------------------------------------------
@@ -625,6 +692,7 @@ function applyLayerFilter() {
             else if (!nodeGroups.has(m)) m.visible = true;   // step logic owns grouped nodes
         });
     });
+    applyDebugHidden();          // objects hidden in the debug panel stay hidden on top of everything
 }
 
 function setLayerHidden(key, hidden) {
@@ -851,6 +919,9 @@ function applyVisibility(step) {
 function applyTransparency(step) {
     // First restore every previously-matched mesh to its authored material.
     partNodes.forEach((meshes) => meshes.forEach((n) => setMeshTransparency(n, null)));
+    // also restore meshes that were tinted through a debug colour-group assignment
+    assignTinted.forEach((n) => setMeshTransparency(n, null));
+    assignTinted.clear();
 
     const spec = step.transparent;
     if (!spec) return;
@@ -900,8 +971,19 @@ function applyTint(step) {
             // Gefahrstoffe colours: only if the part is in the mesh's own descriptor,
             // so a match on a parent group cannot override it
             if (isGf && !descriptorParts(n)?.has(key)) return;
+            // a body assigned to another group in the debug panel is handled below
+            if (isGf && assignedMeshes.has(n)) return;
             setMeshTint(n, gfColors[key] ?? hex);
         });
+    });
+
+    // Debug colour-group assignments: an assigned body takes the colour of its group
+    // in every step whose tint contains that group.
+    assignedMeshes.forEach((group, mesh) => {
+        const hex = spec[group];
+        if (hex === undefined) return;
+        setMeshTint(mesh, gfColors[group] ?? hex);
+        assignTinted.add(mesh);
     });
 }
 
@@ -1245,7 +1327,16 @@ const _hw = new THREE.Vector3();          // hotspot world position
 const HOTSPOT_OCCLUSION = true;
 const OCCLUSION_EPS = 3 * MODEL_SCALE;    // ignore hits this close to the marker (model units × scale)
 const OCCLUSION_INTERVAL_MS = 100;        // test rate; position is still updated every frame
-const OCCLUDER_SKIP_PARTS = new Set(['dach', 'wand', 'boden', 'konstr', 'sicher']);
+// Parts that never block a marker's line of sight: the Sicherungsmaßnahmen.
+const OCCLUDER_NEVER_PARTS = new Set(['sicher']);
+// Parts skipped as occluders, EXCEPT for their blue Absturz bodies (see isHazardMesh):
+// those do block, apart from the body a marker sits on (see ownBodyMeshes).
+const OCCLUDER_SKIP_PARTS = new Set(['dach', 'wand', 'boden', 'konstr']);
+// Blue Absturz bodies = meshes on the layers "Absturzkante an …" / "Absturz in Konstruktion".
+const HAZARD_LABEL_RE = /^absturz/i;
+// How far (fraction of the body's size) a marker may sit outside its own body's bounding box
+// and still count as sitting on it.
+const OWN_BODY_TOL_FRAC = 0.03;
 
 const occRaycaster = new THREE.Raycaster();
 const _occOrigin = new THREE.Vector3();
@@ -1259,12 +1350,67 @@ function isVisibleInHierarchy(node) {
     return true;
 }
 
-function inSkippedPart(node) {
+function inParts(node, parts) {
     for (let n = node; n; n = n.parent) {
         const groups = nodeGroups.get(n);
-        if (groups) for (const g of groups) if (OCCLUDER_SKIP_PARTS.has(g)) return true;
+        if (groups) for (const g of groups) if (parts.has(g)) return true;
     }
     return false;
+}
+
+function isHazardMesh(node) {
+    const label = layerInfo.get(node.userData.layerKey)?.label;
+    return !!label && HAZARD_LABEL_RE.test(label.trim());
+}
+
+// Hazard bodies with their bounding boxes in modelRoot space (the space of the marker
+// positions, so table rotation does not matter). Built lazily, reset by indexBodies().
+function getHazardBodies() {
+    if (hazardBodies) return hazardBodies;
+
+    modelRoot.updateMatrixWorld(true);
+    const inv = modelRoot.matrixWorld.clone().invert();
+    const toRoot = new THREE.Matrix4();
+    const tmp = new THREE.Box3();
+    const size = new THREE.Vector3();
+    const minTol = OCCLUSION_EPS / (modelRoot.getWorldScale(new THREE.Vector3()).x || 1);
+
+    hazardBodies = [];
+    bodyMeshes.forEach((meshes) => {
+        const box = new THREE.Box3();
+        const own = new Set();
+        meshes.forEach((m) => {
+            if (!m.geometry || !isHazardMesh(m)) return;
+            if (!m.geometry.boundingBox) m.geometry.computeBoundingBox();
+            tmp.copy(m.geometry.boundingBox).applyMatrix4(toRoot.multiplyMatrices(inv, m.matrixWorld));
+            box.union(tmp);
+            own.add(m);
+        });
+        if (own.size === 0) return;
+
+        box.getSize(size);
+        const tol = Math.max(minTol, Math.max(size.x, size.y, size.z) * OWN_BODY_TOL_FRAC);
+        hazardBodies.push({box: box.expandByScalar(tol), meshes: own});
+    });
+    console.log(`[occlusion] ${hazardBodies.length} blue Absturz bodies block marker line of sight`);
+    return hazardBodies;
+}
+
+// The hazard body (all its meshes) a marker sits on / inside: it must not hide its own marker.
+// null = the marker is not on any hazard body.
+function ownBodyMeshes(item) {
+    const bodies = getHazardBodies();
+    if (item.ownSrc === bodies) return item.ownMeshes;
+
+    let own = null;
+    bodies.forEach((b) => {
+        if (!b.box.containsPoint(item.local)) return;
+        if (!own) own = new Set();
+        b.meshes.forEach((m) => own.add(m));
+    });
+    item.ownSrc = bodies;
+    item.ownMeshes = own;
+    return own;
 }
 
 let groundPlane = null;
@@ -1329,14 +1475,16 @@ function rebuildOccluders() {
         if (!n.isMesh || n === clickMarker) return;
         if (!isVisibleInHierarchy(n)) return;
         if (n.userData.isSafetyNet) return;
-        if (inSkippedPart(n)) return;
+        if (inParts(n, OCCLUDER_NEVER_PARTS)) return;                 // Sicherungsmaßnahmen: never
+        if (inParts(n, OCCLUDER_SKIP_PARTS) && !isHazardMesh(n)) return;   // …, but blue Absturz bodies block
 
         occluders.push(n);
     });
     occludersDirty = false;
 }
 
-function isOccluded(worldPos) {
+// own = meshes of the body the marker sits on (ignored); see ownBodyMeshes().
+function isOccluded(worldPos, own = null) {
     _occDir.copy(worldPos).sub(_occOrigin);
     const dist = _occDir.length();
     if (dist <= OCCLUSION_EPS) return false;
@@ -1345,7 +1493,8 @@ function isOccluded(worldPos) {
     occRaycaster.set(_occOrigin, _occDir);
     occRaycaster.near = 0;
     occRaycaster.far = dist - OCCLUSION_EPS;
-    return occRaycaster.intersectObjects(occluders, false).length > 0;
+    const hits = occRaycaster.intersectObjects(occluders, false);
+    return own ? hits.some((h) => !own.has(h.object)) : hits.length > 0;
 }
 
 function updateHotspots() {
@@ -1404,7 +1553,7 @@ function updateHotspots() {
 
         if (testOcclusion) {
             // hysteresis: a change must show up twice in a row (edge cases flicker otherwise)
-            const o = isOccluded(_hw);
+            const o = isOccluded(_hw, ownBodyMeshes(item));
             if (item.occluded === undefined || immediateOcc) {
                 item.occluded = o; item.occStreak = 0;
             } else if (o === item.occluded) {
@@ -1477,9 +1626,10 @@ function openInfoBox(def) {
     infoBoxEl.appendChild(head);
 
     if (gf) {
-        const base = gfColors[def.part] ?? GF_DEFAULTS[def.part] ?? '#4fb3f5';
+        // Popup colour: a bit darker than the building colour (or the custom colour from the debug panel)
+        const base = gfPopupColor(def.part);
 
-        // Top headline: darker shade of the material colour, Source Sans 3 ExtraBold
+        // Top headline: popup colour, Source Sans 3 Black
         const headBg = base;                         // all three fields share one colour
         const FONT = '"Source Sans 3", "Segoe UI", Arial, sans-serif';
         const onBase = textOn(base);
@@ -1539,12 +1689,16 @@ function openInfoBox(def) {
             infoBoxEl.appendChild(subsub);
         }
 
+        const swatchBase = gfPopupColors[def.part] ?? gfBuildingColor(def.part);
+
         def.items.forEach((text, i) => {
             const row = document.createElement('div');
             row.className = 'gf-row' + (i % 2 ? ' alt' : '');
             const swatch = document.createElement('span');
             swatch.className = 'gf-swatch';
-            swatch.style.background = lightenHex(base, i % 2 ? 0.55 : 0.35);
+            // Swatches keep their original tint (lightened building colour); they only follow
+            // the header if a custom popup colour was picked in the debug panel.
+            swatch.style.background = lightenHex(swatchBase, i % 2 ? 0.55 : 0.35);
             const label = document.createElement('span');
             label.textContent = text;
             row.append(swatch, label);
@@ -1569,12 +1723,14 @@ function openInfoBox(def) {
     infoBoxEl.scrollTop = 0;
     infoBoxEl.classList.add('open');
     infoBoxOpen = true;
+    infoBoxDef = def;
 }
 
 function closeInfoBox() {
     if (!infoBoxEl) return;
     infoBoxEl.classList.remove('open');
     infoBoxOpen = false;
+    infoBoxDef = null;
     setSelectedMarker(null);
 }
 
@@ -1842,6 +1998,26 @@ function initUI() {
     window.addEventListener('keydown', (e) => {
         if (!flow) return;
 
+        // Simulated input, checked by the key's label (e.key) so it is the same on QWERTY and QWERTZ.
+        // Takes priority over the debug fly-keys below.
+        //   X / Y : simulated encoder angle → turns the MODEL (+step / −step)
+        //   C / V : orbits the CAMERA around the model (left / right). Shift+C still logs the camera pose.
+        const simKey = e.key?.toLowerCase();
+        const isEncKey = simKey === 'x' || simKey === 'y';
+        const isCamKey = (simKey === 'c' || simKey === 'v') && !e.shiftKey;
+        if ((isEncKey || isCamKey) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            const t = e.target;
+            const typing = t instanceof HTMLElement &&
+                (t.isContentEditable || t.tagName === 'TEXTAREA' ||
+                 (t.tagName === 'INPUT' && /^(text|number|search)$/.test(t.type)));
+            if (!typing) {
+                if (isEncKey) simulateEncoder(simKey === 'x' ? 1 : -1);
+                else simulateCameraOrbit(simKey === 'v' ? 1 : -1);
+                e.preventDefault();
+                return;
+            }
+        }
+
         // Debug fly-keys: U/J forward/back, H/K left/right, I/Z up/down.
         if (debugOpen && MOVE_KEYS.has(e.code) && !e.ctrlKey && !e.metaKey && !e.altKey) {
             moveKeys.add(e.code);
@@ -1858,7 +2034,7 @@ function initUI() {
                 closeWebsiteOverlay();
                 break;
             case 'KeyF':       setFreeMode(!freeMode); break;
-            case 'KeyC':       logCameraPose(); break;
+            case 'KeyC':       logCameraPose(); break;      // Shift+C (plain C orbits the camera)
             case 'KeyL':       logNodeNames(); break;
             case 'KeyD':       toggleDebugPanel(); break;
         }
@@ -1906,6 +2082,8 @@ function getState() {
         move: {
             speed: debugMove.speed,
         },
+        encoderOffset: encoderOffsetDeg,
+        camOrbit: camOrbitDeg,       // the saved camera pose already includes this orbit
         key: {
             intensity: keyLight.intensity,
             position: keyLight.position.toArray(),
@@ -1927,8 +2105,15 @@ function getState() {
             fillIntensity: fillLight.shadow.intensity ?? 1,
             keyRadius:     keyLight.shadow.radius,
             fillRadius:    fillLight.shadow.radius,
+            sun2Radius:    sun2Light.shadow.radius,
+            rev: 2,        // softer-shadow defaults: older saved states (no rev) keep the new type + radii
         },
         gf: {...gfColors},
+        gfPopup: {...gfPopupColors},
+        colorAssign: {...colorAssign},
+        shadowCast: {key: keyLight.castShadow, fill: fillLight.castShadow, sun2: sun2Light.castShadow},
+        locks: {...lightLocks},
+        env: {...envColors},
     };
 }
 
@@ -1942,8 +2127,14 @@ function applyState(state) {
         if (Array.isArray(state.camera.target)) controls.target.fromArray(state.camera.target);
         applyCameraFromSpherical();
     }
+    // the restored camera pose already contains the orbit: only remember its angle (no rotating again)
+    if (typeof state.camOrbit === 'number') camOrbitDeg = state.camOrbit;
     if (state.move && typeof state.move.speed === 'number') {
         debugMove.speed = state.move.speed;
+    }
+    if (typeof state.encoderOffset === 'number') {
+        encoderOffsetDeg = state.encoderOffset;
+        applyEncoderOffset();
     }
     if (state.key) {
         if (typeof state.key.intensity === 'number') keyLight.intensity = state.key.intensity;
@@ -1961,18 +2152,44 @@ function applyState(state) {
         if (state.sun2.color) sun2Light.color.set(state.sun2.color);
     }
     if (state.shadows) {
-        if (state.shadows.type)                              applyShadowType(state.shadows.type);
         if (typeof state.shadows.keyIntensity  === 'number') applyShadowIntensity(keyLight,  state.shadows.keyIntensity);
         if (typeof state.shadows.fillIntensity === 'number') applyShadowIntensity(fillLight, state.shadows.fillIntensity);
-        if (typeof state.shadows.keyRadius     === 'number') keyLight.shadow.radius  = state.shadows.keyRadius;
-        if (typeof state.shadows.fillRadius    === 'number') fillLight.shadow.radius = state.shadows.fillRadius;
+        // Type + radii: states saved before the softer-shadow change (no rev) would bring back
+        // PCF Soft with the old radii, so they are ignored; the new defaults stay until you save again.
+        if (state.shadows.rev === 2) {
+            if (state.shadows.type) applyShadowType(state.shadows.type);
+            if (typeof state.shadows.keyRadius  === 'number') keyLight.shadow.radius  = state.shadows.keyRadius;
+            if (typeof state.shadows.fillRadius === 'number') fillLight.shadow.radius = state.shadows.fillRadius;
+            if (typeof state.shadows.sun2Radius === 'number') sun2Light.shadow.radius = state.shadows.sun2Radius;
+        }
     }
     if (state.gf) {
         Object.keys(gfColors).forEach((k) => delete gfColors[k]);
         Object.assign(gfColors, state.gf);
         reapplyTint();
     }
+    if (state.gfPopup) {
+        Object.keys(gfPopupColors).forEach((k) => delete gfPopupColors[k]);
+        Object.assign(gfPopupColors, state.gfPopup);
+    }
+    if (state.colorAssign) {
+        Object.keys(colorAssign).forEach((k) => delete colorAssign[k]);
+        Object.assign(colorAssign, state.colorAssign);
+        rebuildAssignedMeshes();
+        reapplyTint();
+    }
+    if (state.shadowCast) {
+        if (typeof state.shadowCast.key  === 'boolean') keyLight.castShadow  = state.shadowCast.key;
+        if (typeof state.shadowCast.fill === 'boolean') fillLight.castShadow = state.shadowCast.fill;
+        if (typeof state.shadowCast.sun2 === 'boolean') sun2Light.castShadow = state.shadowCast.sun2;
+    }
+    if (state.locks) Object.assign(lightLocks, state.locks);
+    if (state.env) {
+        Object.assign(envColors, state.env);
+        applyEnvColors();
+    }
     refreshDebugRows();
+    refreshOpenInfoBox();
 }
 
 function scheduleSave() {
@@ -2035,6 +2252,10 @@ function ensureLightViz() {
 
 const _lvDir = new THREE.Vector3();
 
+// Debug arrow size, all as fractions of the light→target distance:
+// length of the shaft, cone length, cone width, radius of the dot marking the light.
+const LIGHT_VIZ = {length: 0.3, headLength: 0.025, headWidth: 0.006, dot: 0.007};
+
 function updateLightViz() {
     if (!lightVizItems.length) return;
     lightViz.visible = debugOpen;
@@ -2048,13 +2269,213 @@ function updateLightViz() {
 
         arrow.position.copy(light.position);
         arrow.setDirection(_lvDir);
-        arrow.setLength(len, len * 0.04, len * 0.01);   // thin head
+        arrow.setLength(len * LIGHT_VIZ.length, len * LIGHT_VIZ.headLength, len * LIGHT_VIZ.headWidth);
         arrow.setColor(light.color);                    // follows the colour picker
 
         dot.material.color.copy(light.color);
         dot.position.copy(light.position);
-        dot.scale.setScalar(len * 0.012);               // smaller marker
+        dot.scale.setScalar(len * LIGHT_VIZ.dot);
     });
+}
+
+// ---- Debug: randomise lights -------------------------------------------------
+// Randomises position + intensity of every light that is not locked. Colour is never touched.
+// Position: random direction, the distance to the target stays as fitted (the shadow
+// frustum was fitted for it). Intensity: a random factor of the default intensity.
+const RANDOM_ELEVATION_DEG = [20, 80];       // sun height; very low angles give shadow acne
+const RANDOM_INTENSITY_FACTOR = [0.5, 1.5];  // × default intensity
+
+function debugLights() {
+    return [['key', keyLight], ['fill', fillLight], ['sun2', sun2Light]];
+}
+
+function randomiseLights() {
+    // remember the current state so "Undo" can restore it
+    lightsBeforeRandomise = {};
+    debugLights().forEach(([name, light]) => {
+        lightsBeforeRandomise[name] = {intensity: light.intensity, position: light.position.toArray()};
+    });
+
+    const rand = THREE.MathUtils.randFloat;
+    debugLights().forEach(([name, light]) => {
+        if (lightLocks[name]) return;
+
+        const t = light.target.position;
+        const dist = light.position.distanceTo(t);
+        const az = Math.random() * Math.PI * 2;
+        const el = THREE.MathUtils.degToRad(rand(...RANDOM_ELEVATION_DEG));
+        light.position.set(
+            t.x + dist * Math.cos(el) * Math.sin(az),
+            t.y + dist * Math.sin(el),
+            t.z + dist * Math.cos(el) * Math.cos(az),
+        );
+
+        const base = DEFAULTS?.[name]?.intensity ?? light.intensity;
+        light.intensity = THREE.MathUtils.clamp(base * rand(...RANDOM_INTENSITY_FACTOR), 0, 10);
+    });
+
+    refreshDebugRows();
+    scheduleSave();
+}
+
+function undoRandomiseLights() {
+    if (!lightsBeforeRandomise) return;
+    debugLights().forEach(([name, light]) => {
+        const s = lightsBeforeRandomise[name];
+        if (!s) return;
+        light.intensity = s.intensity;
+        light.position.fromArray(s.position);
+    });
+    lightsBeforeRandomise = null;
+    refreshDebugRows();
+    scheduleSave();
+}
+
+// ---- Debug: sky + ground colours -------------------------------------------------
+// Sky = scene background and fog (so the far ground fades into the same colour).
+function applySkyColor() {
+    if (!scene) return;
+    scene.background?.set(envColors.sky);
+    scene.fog?.color.set(envColors.sky);
+}
+
+function applyGroundColor() {
+    groundMeshes.forEach((node) => {
+        const mats = [
+            ...(Array.isArray(node.material) ? node.material : [node.material]),
+            ...(origMaterials.get(node) ?? []),
+        ];
+        mats.forEach((m) => { if (m?.color) m.color.set(envColors.ground); });
+    });
+}
+
+function applyEnvColors() {
+    applySkyColor();
+    applyGroundColor();
+}
+
+// ---- Debug: colour group assignment ---------------------------------------------
+// Click a body in debug mode (D), then choose one of the Gefahrstoffe colour groups for it.
+// The body takes that group's colour in every step whose tint contains the group.
+// The assignment is saved with the other debug values (colorAssign).
+
+// Body = nearest ancestor-or-self carrying Rhino attributes (below the loaded root);
+// models without attributes (glTF) fall back to the mesh itself.
+function colorBodyOf(mesh) {
+    for (let n = mesh; n && n.parent && n.parent !== modelRoot; n = n.parent) {
+        if (n.userData?.attributes) return n;
+    }
+    return mesh;
+}
+
+// Stable key across reloads: Rhino object id, else the child-index path inside the model file.
+function colorBodyKey(body) {
+    const modelId = body.userData?.modelId ?? '';
+    const id = body.userData?.attributes?.id;
+    if (id) return `${modelId}:${id}`;
+    const path = [];
+    for (let n = body; n && n.parent && n.parent !== modelRoot; n = n.parent) {
+        path.push(n.parent.children.indexOf(n));
+    }
+    return `${modelId}:path:${path.reverse().join('/')}`;
+}
+
+function indexBodies() {
+    bodyMeshes.clear();
+    hazardBodies = null;                     // occlusion: rebuild the hazard body boxes
+    modelRoot.traverse((n) => {
+        if (!n.isMesh || !n.userData.modelId || n === clickMarker) return;
+        const key = colorBodyKey(colorBodyOf(n));
+        if (!bodyMeshes.has(key)) bodyMeshes.set(key, new Set());
+        bodyMeshes.get(key).add(n);
+    });
+    rebuildAssignedMeshes();
+}
+
+function rebuildAssignedMeshes() {
+    assignedMeshes.clear();
+    Object.entries(colorAssign).forEach(([key, group]) => {
+        bodyMeshes.get(key)?.forEach((m) => assignedMeshes.set(m, group));
+    });
+}
+
+function assignPickedBody(group) {
+    if (!pickedBodyKey) return;
+    if (group) colorAssign[pickedBodyKey] = group; else delete colorAssign[pickedBodyKey];
+    rebuildAssignedMeshes();
+    reapplyTint();                           // restores authored materials, then tints again
+    updatePickedInfo();
+}
+
+function setPickedBody(mesh) {
+    pickedMesh = mesh;
+    pickedBodyKey = colorBodyKey(colorBodyOf(mesh));
+    updatePickedInfo();
+    refreshDebugRows();                      // syncs the group dropdown
+}
+
+function updatePickedInfo() {
+    if (!pickedInfoEl) return;
+    if (!pickedBodyKey || !pickedMesh) {
+        pickedInfoEl.textContent = 'Click an object (debug mode) to pick it.';
+        return;
+    }
+    const mesh = pickedMesh;
+    const body = colorBodyOf(mesh);
+    const lines = [];
+    if (body) {
+        lines.push(`picked: ${ownName(body) || body.userData?.attributes?.name || '(unnamed)'}`);
+        lines.push(`layer: ${layerInfo.get(mesh.userData.layerKey)?.label ?? '(none)'}`);
+    }
+    lines.push(`meshes: ${bodyMeshes.get(pickedBodyKey)?.size ?? '?'}`);
+    lines.push(`group: ${colorAssign[pickedBodyKey] ?? '(none)'}`);
+    lines.push(`key: ${pickedBodyKey}`);
+    pickedInfoEl.textContent = lines.join('\n');
+}
+
+// ---- Debug: temporarily hide objects -------------------------------------------
+// Hides the picked body (all its meshes) so markers can be placed inside the model.
+// Hidden = not rendered, no shadow cast, no hotspot occlusion (visible=false) and ignored by
+// the debug click rays (see the debugHidden filter). Survives step / layer changes.
+// Temporary: not saved, a reload brings everything back.
+function applyDebugHidden() {
+    debugHidden.forEach((m) => { m.visible = false; });
+}
+
+function updateHiddenInfo() {
+    if (!hiddenInfoEl) return;
+    hiddenInfoEl.textContent = debugHidden.size
+        ? `hidden meshes: ${debugHidden.size}`
+        : 'nothing hidden';
+}
+
+function hidePickedBody() {
+    if (!pickedBodyKey) return;
+    const meshes = bodyMeshes.get(pickedBodyKey);
+    if (meshes && meshes.size) meshes.forEach((m) => debugHidden.add(m));
+    else if (pickedMesh) debugHidden.add(pickedMesh);
+
+    applyDebugHidden();
+    occludersDirty = true;                   // hotspot occlusion must forget these meshes
+    hideClickMarker();
+    updateHiddenInfo();
+}
+
+function showAllHidden() {
+    if (debugHidden.size === 0) return;
+    const prev = [...debugHidden];
+    debugHidden.clear();
+    prev.forEach((m) => { m.visible = true; });   // meshes outside the step / layer logic need this
+    if (currentStep) applyVisibility(currentStep);    // then re-apply what step and layers say
+    applyLayerFilter();
+    occludersDirty = true;
+    updateHiddenInfo();
+}
+
+function logColorAssignments() {
+    const text = 'const COLOR_ASSIGN = ' + JSON.stringify(colorAssign, null, 4) + ';';
+    console.log(text);
+    navigator.clipboard?.writeText(text).catch(() => {});
 }
 
 // ---- Panel construction --------------------------------------------------
@@ -2066,6 +2487,7 @@ function checkboxRow(label, getValue, onChange) {
     cb.type = 'checkbox';
     cb.checked = getValue();
     cb.addEventListener('change', () => onChange(cb.checked));
+    debugChecks.push({cb, getValue});
     const t = document.createElement('span');
     t.textContent = label;
     t.style.color = '#aaa';
@@ -2121,6 +2543,45 @@ function buildDebugPanel() {
         {label: 'Set camera from view', onClick: setCameraFromView},
     ]));
 
+    // ---- Simulated encoder input (same as the Python /stream angle) ----
+    debugPanel.appendChild(section('Simulate encoder (keys Y / X)'));
+    debugPanel.appendChild(slider('Offset °', -180, 180, 0.5,
+        () => encoderOffsetDeg, (v) => { encoderOffsetDeg = v; applyEncoderOffset(); }));
+    debugPanel.appendChild(hint('Offset: model rotation = Python angle + offset (saved).'));
+    debugPanel.appendChild(slider('Step °', 1, 45, 1,
+        () => simEncoderStep, (v) => { simEncoderStep = v; }));
+    debugPanel.appendChild(buttonRow([
+        {label: '◀ Y  −', onClick: () => simulateEncoder(-1)},
+        {label: 'X  + ▶', onClick: () => simulateEncoder(1)},
+    ]));
+
+    // ---- Camera orbit around the model (keys C / V) ----
+    debugPanel.appendChild(section('Camera orbit (keys C / V)'));
+    debugPanel.appendChild(slider('Orbit °', -180, 180, 0.5,
+        () => camOrbitDeg, (v) => { setCameraOrbit(v); }));
+    debugPanel.appendChild(slider('Step °', 1, 45, 1,
+        () => camOrbitStep, (v) => { camOrbitStep = v; }));
+    debugPanel.appendChild(hint('Camera swings around the model centre. Saved with the camera.'));
+    debugPanel.appendChild(buttonRow([
+        {label: '◀ C  left', onClick: () => simulateCameraOrbit(-1)},
+        {label: 'V  right ▶', onClick: () => simulateCameraOrbit(1)},
+        {label: 'Reset orbit', onClick: () => { setCameraOrbit(0); refreshDebugRows(); scheduleSave(); }},
+    ]));
+
+    // ---- Randomise lights (position + intensity, never colour) ----
+    debugPanel.appendChild(section('Randomise lights'));
+    [['key', 'Lock key light'], ['fill', 'Lock fill light'], ['sun2', 'Lock sun 2']].forEach(([name, label]) => {
+        debugPanel.appendChild(checkboxRow(
+            label,
+            () => lightLocks[name],
+            (on) => { lightLocks[name] = on; scheduleSave(); }));
+    });
+    debugPanel.appendChild(hint('Randomises position + intensity of unlocked lights, never the colour.'));
+    debugPanel.appendChild(buttonRow([
+        {label: 'Randomise', onClick: randomiseLights},
+        {label: 'Undo', onClick: undoRandomiseLights},
+    ]));
+
     // ---- Key light ----
     debugPanel.appendChild(section('Key light'));
     debugPanel.appendChild(slider('Intensity', 0, 10, 0.05,
@@ -2165,6 +2626,17 @@ function buildDebugPanel() {
 
     // ---- Shadows ----
     debugPanel.appendChild(section('Shadows'));
+    [[keyLight, 'Key light casts shadow'], [fillLight, 'Fill light casts shadow'], [sun2Light, 'Sun 2 casts shadow']]
+        .forEach(([light, label]) => {
+            debugPanel.appendChild(checkboxRow(
+                label,
+                () => light.castShadow,
+                (on) => {
+                    light.castShadow = on;
+                    light.shadow.needsUpdate = true;       // redraw its shadow map when switched back on
+                    scheduleSave();
+                }));
+        });
     debugPanel.appendChild(selectRow(
         'Type',
         Object.keys(SHADOW_TYPES),
@@ -2190,16 +2662,82 @@ function buildDebugPanel() {
         () => sun2Light.shadow.radius,
         (v) => { sun2Light.shadow.radius = v; sun2Light.shadow.needsUpdate = true; }));
 
+    // ---- Environment colours (saved with the other debug values) ----
+    debugPanel.appendChild(section('Environment'));
+    debugPanel.appendChild(colorRow('Sky',
+        () => envColors.sky,
+        (hex) => { envColors.sky = hex; applySkyColor(); }));
+    debugPanel.appendChild(colorRow('Ground',
+        () => envColors.ground,
+        (hex) => { envColors.ground = hex; applyGroundColor(); }));
+
     // ---- Gefahrstoffe colours ----
     debugPanel.appendChild(section('Gefahrstoffe colours'));
     Object.keys(GF_DEFAULTS).forEach((key) => {
         debugPanel.appendChild(colorRow(
             key.replace('gf_', ''),
-            () => gfColors[key] ?? GF_DEFAULTS[key],
-            (hex) => { gfColors[key] = hex; reapplyTint(); }));
+            () => gfBuildingColor(key),
+            (hex) => {
+                gfColors[key] = hex;
+                reapplyTint();
+                refreshDebugRows();          // the default popup colour follows the building colour
+                refreshOpenInfoBox();
+            }));
+    });
+
+    // ---- Gefahrstoffe popup colours (default: building colour, a bit darker) ----
+    debugPanel.appendChild(section('Gefahrstoffe popup colours'));
+    debugPanel.appendChild(hint(`Default: building colour darkened by ${Math.round(GF_POPUP_DARKEN * 100)} %`));
+    Object.keys(GF_DEFAULTS).forEach((key) => {
+        debugPanel.appendChild(colorRow(
+            key.replace('gf_', ''),
+            () => gfPopupColor(key),
+            (hex) => { gfPopupColors[key] = hex; refreshOpenInfoBox(); }));
     });
     debugPanel.appendChild(buttonRow([
         {label: 'Log GF colours', onClick: logGfColors},
+        {label: 'Reset popup colours', onClick: () => {
+            Object.keys(gfPopupColors).forEach((k) => delete gfPopupColors[k]);
+            refreshDebugRows();
+            refreshOpenInfoBox();
+            scheduleSave();
+        }},
+    ]));
+
+    // ---- Colour group assignment (click an object in debug mode, then pick its group) ----
+    debugPanel.appendChild(section('Colour group of clicked object'));
+    pickedInfoEl = document.createElement('div');
+    pickedInfoEl.style.cssText = 'margin: 4px 0; color: #ccc; font-size: 10px; white-space: pre-wrap; word-break: break-all;';
+    pickedInfoEl.textContent = 'Click an object (debug mode) to pick it.';
+    debugPanel.appendChild(pickedInfoEl);
+    debugPanel.appendChild(selectRow(
+        'Group',
+        ['(none)', ...Object.keys(GF_DEFAULTS).map((k) => k.replace('gf_', ''))],
+        () => (pickedBodyKey && colorAssign[pickedBodyKey]?.replace('gf_', '')) || '(none)',
+        (name) => assignPickedBody(name === '(none)' ? null : `gf_${name}`)));
+    debugPanel.appendChild(hint('Takes effect in steps whose tint contains that group.'));
+    debugPanel.appendChild(buttonRow([
+        {label: 'Clear all', onClick: () => {
+            Object.keys(colorAssign).forEach((k) => delete colorAssign[k]);
+            rebuildAssignedMeshes();
+            reapplyTint();
+            updatePickedInfo();
+            refreshDebugRows();
+            scheduleSave();
+        }},
+        {label: 'Log assignments', onClick: logColorAssignments},
+    ]));
+
+    // ---- Temporarily hide objects (pick one first, see above) ----
+    debugPanel.appendChild(section('Hide objects (temporary)'));
+    hiddenInfoEl = document.createElement('div');
+    hiddenInfoEl.style.cssText = 'margin: 4px 0; color: #ccc; font-size: 10px;';
+    hiddenInfoEl.textContent = 'nothing hidden';
+    debugPanel.appendChild(hiddenInfoEl);
+    debugPanel.appendChild(hint('Hides the clicked object: no collision, no shadow. A reload restores everything.'));
+    debugPanel.appendChild(buttonRow([
+        {label: 'Hide picked object', onClick: hidePickedBody},
+        {label: 'Show all', onClick: showAllHidden},
     ]));
 
     // ---- Rhino layers (filled by renderLayerPanel() after the models load) ----
@@ -2396,6 +2934,7 @@ function refreshDebugRows() {
         input.value = h;
         val.textContent = h;
     });
+    debugChecks.forEach(({ cb, getValue }) => { cb.checked = !!getValue(); });
 }
 
 function resetDebugState() {
@@ -2664,7 +3203,7 @@ function onCanvasClick(event) {
 
     const hits = raycaster
         .intersectObject(modelRoot, true)
-        .filter((h) => h.object !== clickMarker);
+        .filter((h) => h.object !== clickMarker && !debugHidden.has(h.object));   // hidden = no collision
 
     if (hits.length === 0) {
         hideClickMarker();
@@ -2672,6 +3211,7 @@ function onCanvasClick(event) {
     }
 
     const hitObj = hits[0].object;
+    setPickedBody(hitObj);                   // remember it for the colour-group assignment
     const world = hits[0].point;
     const local = modelRoot.worldToLocal(world.clone());
 
@@ -2730,7 +3270,7 @@ function onCanvasRightClick(event) {
     raycaster.setFromCamera(pointer, camera);
     const hits = raycaster
         .intersectObject(modelRoot, true)
-        .filter((h) => h.object !== clickMarker);
+        .filter((h) => h.object !== clickMarker && !debugHidden.has(h.object));   // hidden = no collision
     if (hits.length === 0) return;
 
     const local = modelRoot.worldToLocal(hits[0].point.clone());
@@ -3050,27 +3590,79 @@ function updateInfoOverlay() {
 // ----------------------------------------------------------------------------
 // Table rotation (encoder) — unchanged behaviour: /stream sends the angle in °
 // ----------------------------------------------------------------------------
+// One encoder reading in degrees. Used by the /stream handler below AND by the simulated
+// input (keys X / Y, debug panel), so the simulation takes exactly the same path:
+// deadband → activity timer → target angle → screensaver "model moved" trigger.
+function onEncoderDeg(deg) {
+    if (freeMode) return;                              // free camera owns the view
+    if (Number.isNaN(deg)) return;
+
+    // deadband: sensor noise below ENCODER_DEADBAND_DEG must not wiggle the model
+    let dd = Math.abs(deg - lastAcceptedDeg) % 360;
+
+    if (dd > 180) dd = 360 - dd;
+    if (lastAcceptedDeg !== null && dd < ENCODER_DEADBAND_DEG) return;
+    lastAcceptedDeg = deg;
+
+    markActivity();
+    targetYaw = THREE.MathUtils.degToRad(deg + encoderOffsetDeg);
+    checkRotateTrigger(deg);        // screensaver: model moved → leave step 0 (raw value, offset is no movement)
+}
+
+// Offset between the Python angle and the model rotation: model yaw = encoder angle + offset.
+// Re-applies the last accepted encoder value right away (0° if none has arrived yet).
+function applyEncoderOffset() {
+    targetYaw = THREE.MathUtils.degToRad((lastAcceptedDeg ?? 0) + encoderOffsetDeg);
+}
+
 function initServerSentEvents() {
     if (!CONFIG.rotationFromEncoder) return;
 
     const es = new EventSource('/stream');
     es.onmessage = (event) => {
-        if (freeMode) return;                              // free camera owns the view
         if (!event.data || event.data === '[]') return;
-        const deg = parseFloat(event.data.replace('[', '').replace(']', ''));
-        if (!Number.isNaN(deg)) {
-            // deadband: sensor noise below ENCODER_DEADBAND_DEG must not wiggle the model
-            let dd = Math.abs(deg - lastAcceptedDeg) % 360;
-
-            if (dd > 180) dd = 360 - dd;
-            if (lastAcceptedDeg !== null && dd < ENCODER_DEADBAND_DEG) return;
-            lastAcceptedDeg = deg;
-
-            markActivity();
-            targetYaw = THREE.MathUtils.degToRad(deg);
-            checkRotateTrigger(deg);        // screensaver: model moved → leave step 0
-        }
+        onEncoderDeg(parseFloat(event.data.replace('[', '').replace(']', '')));
     };
+}
+
+// Simulated Python input: key X turns the model by +step, key Y by −step
+// (flip the sign in simulateEncoder() if it turns the wrong way). Holding the key repeats.
+// ---- Camera orbit (keys C / V, debug panel) ---------------------------------------
+// Swings the camera AND its look-at target around the vertical axis through the model centre
+// by the difference to the current orbit angle. The view relative to the model is the same as
+// turning the model, but the lights stay fixed in the world. Positive = camera moves to the right.
+function setCameraOrbit(deg) {
+    const delta = deg - camOrbitDeg;
+    camOrbitDeg = deg;
+    if (!delta) return;
+
+    const a = THREE.MathUtils.degToRad(delta);
+    const rot = (p) => {
+        _orbV.set(p.x - modelCenter.x, 0, p.z - modelCenter.z).applyAxisAngle(_UP, a);
+        p.x = modelCenter.x + _orbV.x;
+        p.z = modelCenter.z + _orbV.z;
+    };
+    rot(camera.position);
+    rot(controls.target);
+    if (camTween) { rot(camTween.fromPos); rot(camTween.fromTarget); rot(camTween.toPos); rot(camTween.toTarget); }
+    if (normalView) { rot(normalView.pos); rot(normalView.target); }   // view saved while in 360° mode
+
+    camera.lookAt(controls.target);
+    controls.update();
+    readCameraFromView();                    // keep the debug camera sliders in sync
+}
+
+function simulateCameraOrbit(dir) {
+    markActivity();
+    const next = camOrbitDeg + dir * camOrbitStep;
+    setCameraOrbit(((next + 540) % 360) - 180);          // wrap to −180…180
+    refreshDebugRows();
+}
+
+function simulateEncoder(dir) {
+    const cur = lastAcceptedDeg ?? 0;                  // continue from the last (raw) encoder value
+    const deg = (((cur + dir * simEncoderStep) % 360) + 360) % 360;
+    onEncoderDeg(deg);
 }
 
 // ----------------------------------------------------------------------------
