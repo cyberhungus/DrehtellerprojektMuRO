@@ -18,7 +18,7 @@ import {StepFlow} from './step-engine.js';
 //   Hotspots .................. markers, line-of-sight test, popups, info box, website overlay, screensaver
 //   UI wiring ................. buttons and keyboard shortcuts
 //   Debug panel ............... D panel, saved debug state, authoring helpers that print to the console
-//   Turntable and camera orbit  /stream angle, keys X / Y (simulated angle) and C / V (manual orbit)
+//   Turntable and camera orbit  /stream angle and C / V (manual orbit)
 //   Render loop, Idle timer, Colour helpers, Bootstrap (last)
 
 // ----------------------------------------------------------------------------
@@ -148,7 +148,6 @@ let hiddenInfoEl = null;                     // "hidden meshes: n" text in the d
 let hazardBodies = null;                     // [{box, meshes}] blue Absturz bodies (lazy, see getHazardBodies)
 let occluders = [];                          // solid visible meshes that can hide a marker (see rebuildOccluders)
 let occludersDirty = true;                   // set on step / layer changes
-let simEncoderStep = 5;                      // degrees per simulated encoder step (keys X / Y, debug panel)
 let encoderOffsetDeg = 0;                    // added to every encoder angle (Python value) – debug slider, saved
 let camOrbitDeg = 0;                         // manual camera orbit currently applied (keys C / V, debug slider); part of the saved pose
 let camOrbitTargetDeg = 0;                   // where it is easing to (updateButtonOrbit)
@@ -157,12 +156,8 @@ const _orbV = new THREE.Vector3();
 // The turntable (Python) angle orbits the CAMERA around the model; the model itself never rotates.
 let turnTargetDeg = 0;                       // camera orbit the turntable asks for (eased in updateTurntableOrbit)
 let turnApplied = 0;                         // part of it currently applied to the camera (not saved with the pose)
-// While you test with keys X / Y, a real sensor streaming through /stream would overwrite the simulated
-// angle within milliseconds. So real values are ignored for SIM_HOLD_MS after the last simulated key.
-const SIM_HOLD_MS = 3000;
-let lastSimInputMs = -1e9;
 // Shown in the console and in the D-mode overlay, so you can tell WHICH main.js the browser is running.
-const BUILD_STAMP = 'camera-orbit v4 (cleanup) 2026-12-19';
+const BUILD_STAMP = 'camera-orbit v5 (no X/Y keys) 2026-12-19';
 console.log('[build]', BUILD_STAMP);
 
 // Debug "Reset": which parameter groups the reset button restores (checkboxes in the panel).
@@ -1944,7 +1939,7 @@ function initUI() {
         if (!flow) return;
 
         // Typing / pasting in a text field (e.g. the settings import box): no shortcuts at all,
-        // otherwise arrow keys, D, F, X, Y … would navigate, toggle panels or orbit the camera.
+        // otherwise arrow keys, D, F, C, V … would navigate, toggle panels or orbit the camera.
         const tgt = e.target;
         if (tgt instanceof HTMLElement &&
             (tgt.isContentEditable || tgt.tagName === 'TEXTAREA' ||
@@ -1952,14 +1947,11 @@ function initUI() {
 
         // Simulated input, checked by the key's label (e.key) so it is the same on QWERTY and QWERTZ.
         // Takes priority over the debug fly-keys below.
-        //   X / Y : simulated encoder angle (+step / −step) → turntable orbit of the CAMERA
         //   C / V : manual camera orbit around the model (left / right). Shift+C logs the camera pose.
         const simKey = e.key?.toLowerCase();
-        const isEncKey = simKey === 'x' || simKey === 'y';
         const isCamKey = (simKey === 'c' || simKey === 'v') && !e.shiftKey;
-        if ((isEncKey || isCamKey) && !e.ctrlKey && !e.metaKey && !e.altKey) {
-            if (isEncKey) simulateEncoder(simKey === 'x' ? 1 : -1);
-            else simulateCameraOrbit(simKey === 'v' ? 1 : -1);
+        if (isCamKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            simulateCameraOrbit(simKey === 'v' ? 1 : -1);
             e.preventDefault();
             return;
         }
@@ -2542,17 +2534,11 @@ function buildDebugPanel() {
         {label: 'Set camera from view', onClick: setCameraFromView},
     ]));
 
-    // ---- Simulated encoder input (same as the Python /stream angle) ----
-    debugPanel.appendChild(section('Turntable (Python angle) · keys Y / X simulate it'));
+    // ---- Turntable (Python /stream angle) ----
+    debugPanel.appendChild(section('Turntable (Python angle)'));
     debugPanel.appendChild(slider('Offset °', -180, 180, 0.5,
         () => encoderOffsetDeg, (v) => { encoderOffsetDeg = v; applyTurntableTargets(); }));
     debugPanel.appendChild(hint('Angle = Python value + offset. It orbits the camera around the model (eased); the model never turns. (saved)'));
-    debugPanel.appendChild(slider('Step °', 1, 45, 1,
-        () => simEncoderStep, (v) => { simEncoderStep = v; }));
-    debugPanel.appendChild(buttonRow([
-        {label: '◀ Y  −', onClick: () => simulateEncoder(-1)},
-        {label: 'X  + ▶', onClick: () => simulateEncoder(1)},
-    ]));
 
     // ---- Camera orbit around the model (keys C / V) ----
     debugPanel.appendChild(section('Camera orbit (keys C / V)'));
@@ -3648,20 +3634,17 @@ function updateInfoOverlay() {
 // ----------------------------------------------------------------------------
 // The model and the lights never move. Two things swing the CAMERA around the vertical axis through
 // the building centre (modelCenter); both are eased in animate():
-//   • turntable: the Python angle (/stream, or keys X / Y) + offset, applied the OPPOSITE way round, so
+//   • turntable: the Python angle (/stream) + offset, applied the OPPOSITE way round, so
 //     it looks as if the model were turning. Not part of the saved camera pose.
 //   • manual orbit: keys C / V and the debug slider. Part of the saved camera pose.
 
 // ---- Turntable (Python angle) ----
 
-// One encoder reading in degrees. Used by the /stream handler AND by the simulated input (keys X / Y,
-// debug panel), so the simulation takes exactly the same path:
+// One encoder reading in degrees, from the /stream handler:
 // deadband → activity timer → target angle → screensaver "model moved" trigger.
-function onEncoderDeg(deg, simulated = false) {
+function onEncoderDeg(deg) {
     if (freeMode) return;                              // free camera owns the view
     if (Number.isNaN(deg)) return;
-    if (simulated) lastSimInputMs = performance.now();
-    else if (performance.now() - lastSimInputMs < SIM_HOLD_MS) return;   // a real sensor must not fight the keys
 
     // deadband: sensor noise below ENCODER_DEADBAND_DEG must not wiggle the view
     let dd = Math.abs(deg - lastAcceptedDeg) % 360;
@@ -3697,14 +3680,6 @@ function initServerSentEvents() {
         if (!event.data || event.data === '[]') return;
         onEncoderDeg(parseFloat(event.data.replace('[', '').replace(']', '')));
     };
-}
-
-// Simulated Python input: key X = +step, key Y = −step on the encoder angle (the camera follows, eased).
-// Flip the signs in the key handler if it turns the wrong way. Holding the key repeats.
-function simulateEncoder(dir) {
-    const cur = lastAcceptedDeg ?? 0;                  // continue from the last (raw) encoder value
-    const deg = (((cur + dir * simEncoderStep) % 360) + 360) % 360;
-    onEncoderDeg(deg, true);
 }
 
 // ---- Manual orbit (keys C / V, debug panel) ----
