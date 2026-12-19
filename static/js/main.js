@@ -7,6 +7,20 @@ import {Rhino3dmLoader} from 'three/addons/loaders/3DMLoader.js';
 import {CONFIG} from './steps.js';
 import {StepFlow} from './step-engine.js';
 
+// BG BAU "BIM SafetyCheck" kiosk: 3D building viewer driven by a step menu (steps.js) and a turntable
+// angle that the Python component streams through /stream. The model never rotates; the camera orbits it.
+//
+// Layout of this file, top to bottom:
+//   Tunables, State ........... constants and module-wide state (all declared before any code runs)
+//   Scene setup ............... renderer, camera, lights, GPU warm-up, orbit pivot; Lights and shadows
+//   Models and parts .......... loading, Rhino layers, part matching, materials, transparency, tint
+//   Steps, Free camera ........ step-engine callbacks and the 360° mode
+//   Hotspots .................. markers, line-of-sight test, popups, info box, website overlay, screensaver
+//   UI wiring ................. buttons and keyboard shortcuts
+//   Debug panel ............... D panel, saved debug state, authoring helpers that print to the console
+//   Turntable and camera orbit  /stream angle, keys X / Y (simulated angle) and C / V (manual orbit)
+//   Render loop, Idle timer, Colour helpers, Bootstrap (last)
+
 // ----------------------------------------------------------------------------
 // Tunables
 // ----------------------------------------------------------------------------
@@ -21,6 +35,10 @@ const GROUND_COLOR =  '#9a9a9a';  // Grundfläche: warm light grey, different fr
 const BG_COLOR =  '#d3e6f5';
 // Where the debug panel persists its camera/light values across reloads.
 const DEBUG_STORAGE_KEY = 'debug.cameraLights.v2';
+// Rhino layer name of the ground ("Grundfläche", written with ä / ae / a in different exports).
+const GROUND_LABEL_RE = /grundfl.{1,3}che/i;
+// Page shown by the website button (btn-web). Relative, so it works on localhost and 127.0.0.1 alike.
+const WEBSITE_URL = '/mirror/bim-safety-check/';
 
 // Shadow map types exposed in the debug panel.
 const SHADOW_TYPES = {
@@ -33,38 +51,6 @@ const SHADOW_TYPES = {
 // Debug light-direction arrows
 const lightViz = new THREE.Group();          // added to the scene on first use
 let lightVizItems = [];                      // { light, arrow, dot }
-
-function shadowTypeName(type) {
-    for (const [name, t] of Object.entries(SHADOW_TYPES)) {
-        if (t === type) return name;
-    }
-    return 'PCF Soft';
-}
-
-function applyShadowType(name) {
-    const type = SHADOW_TYPES[name];
-    if (type === undefined || type === renderer.shadowMap.type) return;
-
-    renderer.shadowMap.type = type;
-    renderer.shadowMap.needsUpdate = true;
-
-    // Materials need recompiling when the shadow sampling changes.
-    scene.traverse((obj) => {
-        if (!obj.material) return;
-        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-        mats.forEach((m) => { if (m) m.needsUpdate = true; });
-    });
-}
-
-function applyShadowIntensity(light, v) {
-    // LightShadow.intensity requires three.js r165+
-    if (!('intensity' in light.shadow)) {
-        console.warn('[shadows] shadow.intensity not supported by this three.js version');
-        return;
-    }
-    light.shadow.intensity = v;
-    light.shadow.needsUpdate = true;
-}
 
 // Debug fly-keys (only active while the debug panel is open):
 //   U forward · J back · H left · K right · I up · Z down
@@ -88,11 +74,11 @@ let activeHotspots = new Set();
 let screensaverEl = null;                    // full-screen overlay image (step 0)
 let infoBoxEl = null;                        // left info box (3 headlines + 3 images)
 let infoBoxOpen = false;
-let viewShift = 0, lastShift = -1, lastViewW = 0, lastViewH = 0;   // px the 3D view is moved right
 let lastEncoderDeg = null;                   // baseline to detect "model was moved"
 const tintCache = new WeakMap();             // Material -> Map<hex, tinted clone>
 let websiteOverlayEl = null;
-let websiteFrameEl = null;
+let websiteFrameEl = null;                    // the iframe currently shown
+const websiteFrames = new Map();             // url -> iframe (all kept loaded, see preloadWebsites)
 let websiteBtnEl = null;
 let clickDummyBtnEl = null;
 let clickDummyUrl = null;                    // set per step: Absturz -> /clickdummy, Gefahren -> /clickdummy2
@@ -100,7 +86,7 @@ let clickDummyUrl = null;                    // set per step: Absturz -> /clickd
 
 let renderer, scene, camera, controls;
 let keyLight, fillLight, sun2Light;          // exposed for the debug panel
-const modelRoot = new THREE.Group();         // everything rotates with the table
+const modelRoot = new THREE.Group();         // the whole model (scaled by MODEL_SCALE); never rotated, the camera orbits it
 const nodeGroups = new Map();                // Object3D -> Set<partName>
 const partNodes = new Map();                 // partName -> Set<mesh> (for transparency)
 const materialBaseline = new WeakMap();      // Material -> {transparent, opacity, depthWrite}
@@ -129,16 +115,15 @@ let floorY = 0;
 // ground. Units are world space (i.e. AFTER MODEL_SCALE), so small numbers here.
 const FLOOR_OFFSET = 2;   // ← tune to your ground/terrace mesh
 
-let targetYaw = 0;
 let lastAcceptedDeg = null;
-const ENCODER_DEADBAND_DEG = 0.3;           // ignore encoder changes smaller than this                           // radians, from the encoder
+const ENCODER_DEADBAND_DEG = 0.3;           // ignore encoder changes smaller than this
 const rotationLerpSpeed = CONFIG.rotationLerpSpeed ?? 4.5;
 let lastFrameTime = performance.now();       // THREE.Clock is deprecated
 
-// Debug panel state — declared here so it exists before bootstrap() runs.
+// Debug panel state
 let debugPanel = null;
 let debugOpen = false;
-let infoVisible = false;         // model position/rotation overlay (shown in D mode)
+let infoVisible = false;         // model position / camera overlay (shown in D mode)
 const debugRows = [];                        // { input, val, getValue }
 const debugColors = [];                     // { input, val, getHex } — light color pickers
 const debugChecks = [];                     // { cb, getValue } — checkbox rows, refreshed with the panel
@@ -161,11 +146,34 @@ let pickedInfoEl = null;                     // info text in the debug panel
 const debugHidden = new Set();               // meshes hidden through the debug panel (temporary, not saved)
 let hiddenInfoEl = null;                     // "hidden meshes: n" text in the debug panel
 let hazardBodies = null;                     // [{box, meshes}] blue Absturz bodies (lazy, see getHazardBodies)
+let occluders = [];                          // solid visible meshes that can hide a marker (see rebuildOccluders)
+let occludersDirty = true;                   // set on step / layer changes
 let simEncoderStep = 5;                      // degrees per simulated encoder step (keys X / Y, debug panel)
 let encoderOffsetDeg = 0;                    // added to every encoder angle (Python value) – debug slider, saved
-let camOrbitDeg = 0;                         // camera orbit around the model (keys C / V, debug slider, saved)
+let camOrbitDeg = 0;                         // manual camera orbit currently applied (keys C / V, debug slider); part of the saved pose
+let camOrbitTargetDeg = 0;                   // where it is easing to (updateButtonOrbit)
 let camOrbitStep = 5;                        // degrees per C / V key press
 const _orbV = new THREE.Vector3();
+// The turntable (Python) angle orbits the CAMERA around the model; the model itself never rotates.
+let turnTargetDeg = 0;                       // camera orbit the turntable asks for (eased in updateTurntableOrbit)
+let turnApplied = 0;                         // part of it currently applied to the camera (not saved with the pose)
+// While you test with keys X / Y, a real sensor streaming through /stream would overwrite the simulated
+// angle within milliseconds. So real values are ignored for SIM_HOLD_MS after the last simulated key.
+const SIM_HOLD_MS = 3000;
+let lastSimInputMs = -1e9;
+// Shown in the console and in the D-mode overlay, so you can tell WHICH main.js the browser is running.
+const BUILD_STAMP = 'camera-orbit v4 (cleanup) 2026-12-19';
+console.log('[build]', BUILD_STAMP);
+
+// Debug "Reset": which parameter groups the reset button restores (checkboxes in the panel).
+// Each group lists the keys of the saved debug state (see getState) it covers.
+const RESET_GROUPS = {
+    camera:    {label: 'Camera (pose, orbit, fly speed)', keys: ['camera', 'camOrbit', 'move']},
+    lighting:  {label: 'Lighting (lights, shadows)',       keys: ['key', 'fill', 'sun2', 'shadows', 'shadowCast', 'locks', 'lightsRev']},
+    materials: {label: 'Materials (colours, groups, sky, ground)', keys: ['gf', 'gfPopup', 'colorAssign', 'env']},
+    turntable: {label: 'Turntable (offset)',               keys: ['encoderOffset']},
+};
+const resetSel = {camera: true, lighting: true, materials: true, turntable: true};
 const debugCam = {azimuth: 0, elevation: 0, distance: 10};
 const debugMove = {speed: 5};                // fly speed (scene units / second)
 const moveKeys = new Set();                  // currently held fly-keys
@@ -193,103 +201,10 @@ const gfPopupColors = {};
 const GF_POPUP_DARKEN = 0.2;                 // 0 = same as the building, 1 = black
 let infoBoxDef = null;                       // definition of the open info box (to re-render it live)
 
-function gfBuildingColor(key) {
-    return gfColors[key] ?? GF_DEFAULTS[key] ?? '#4fb3f5';
-}
-
-function gfPopupColor(key) {
-    return gfPopupColors[key] ?? darkenHex(gfBuildingColor(key), GF_POPUP_DARKEN);
-}
-
-// Re-renders an open Gefahrstoffe popup, so debug colour changes show up immediately.
-function refreshOpenInfoBox() {
-    if (infoBoxOpen && infoBoxDef && Array.isArray(infoBoxDef.items)) openInfoBox(infoBoxDef);
-}
-
-
-// Page shown in the website overlay (btn-web). Relative, so it works on localhost and 127.0.0.1 alike.
-const WEBSITE_URL = '/mirror/bim-safety-check/';
-
-function reapplyTint() {
-    if (!currentStep) return;
-    applyTransparency(currentStep);   // restores authored materials first
-    applyTint(currentStep);
-}
-
-function logGfColors() {
-    const keys = Object.keys(GF_DEFAULTS);
-    const lines = keys
-        .map((k) => `    ${k.replace('gf_', '')}: '${gfBuildingColor(k)}',`);
-    const popupLines = keys
-        .map((k) => `    ${k.replace('gf_', '')}: '${gfPopupColor(k)}',`);
-    const text = 'const GF = {\n' + lines.join('\n') + '\n};\n\n' +
-        'const GF_POPUP = {\n' + popupLines.join('\n') + '\n};';
-    console.log(text);
-    navigator.clipboard?.writeText(text).catch(() => {});
-}
-
-const SHIELD_SVG =
-    '<svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.2 7.9-8 9-4.8-1.1-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg>';
-
-// Danger hotspot: triangle with "!" (colour comes from the hotspot definition).
-function dangerSvg(color) {
-    return '<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">' +
-        `<path d="M20 4 L37.5 34.5 H2.5 Z" fill="${color}" stroke="#ffffff" stroke-width="3" stroke-linejoin="round"/>` +
-        '<rect x="18.3" y="14" width="3.4" height="11" rx="1.7" fill="#ffffff"/>' +
-        '<circle cx="20" cy="29.2" r="2" fill="#ffffff"/>' +
-        '</svg>';
-}
-
-// Info hotspot: round white marker with an "i".
-const INFO_SVG =
-    '<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">' +
-    '<circle cx="20" cy="20" r="18" fill="#ffffff" stroke="#9aa3ad" stroke-width="3"/>' +
-    '<circle cx="20" cy="12.5" r="2.6" fill="#33404d"/>' +
-    '<rect x="18" y="17" width="4" height="12.5" rx="2" fill="#33404d"/>' +
-    '</svg>';
-
-// Default hotspot marker: cyan circle with a white smiley face.
-const SMILEY_SVG =
-    '<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">' +
-    '<circle cx="20" cy="20" r="18" fill="#00d8f0" stroke="#0aa9c4" stroke-width="3"/>' +
-    '<circle cx="20" cy="14.5" r="3.2" fill="#ffffff"/>' +
-    '<path d="M12 22 q8 7 16 0" stroke="#ffffff" stroke-width="3.4" fill="none" stroke-linecap="round"/>' +
-    '</svg>';
-
 // ----------------------------------------------------------------------------
-// Bootstrap
+// Scene setup
 // ----------------------------------------------------------------------------
-(async function bootstrap() {
-    initRenderer();
-    initUI();
-    initDebugState();          // seed defaults, then apply saved (if any)
-    buildDebugPanel();         // reads whatever state we ended up with
-
-    await loadModels();
-    computeModelCenter();      // pivot for the table rotation (and the 360° camera target)
-    assignNetMaterials();
-    renderLayerPanel();        // fill the "Layers" section of the debug panel
-    fitShadowCameras();
-//addGroundPlane();
-
-    indexParts();
-    indexBodies();             // bodies for the debug colour-group assignment
-    buildHotspots();
-    snapHazardMarkers();
-
-    flow = new StepFlow(CONFIG.steps, {startId: CONFIG.startStep, onChange: onStepChange});
-    flow.validate({parts: CONFIG.parts, hotspots: CONFIG.hotspots})
-        .forEach((p) => console.warn(`[steps] ${p}`));
-
-    $('loading-overlay').style.display = 'none';
-
-flow.start();
-initIdleTimer();
-    renderer.setAnimationLoop(animate);
-    initServerSentEvents();
-})();
-
-    function tuneShadow(light, normalBias, bias = -0.001) {
+function tuneShadow(light, normalBias, bias = -0.001) {
     light.shadow.bias = bias;
     light.shadow.normalBias = normalBias;
 }
@@ -334,10 +249,14 @@ function initRenderer() {
     // ---- Lights: two suns + a fill, all casting shadows, plus a soft sky bounce ----
     scene.add(new THREE.AmbientLight(0xffffff, 1.325));   // as in the old version
 
-    // Sun 1 (key): lower (~33° instead of ~45°) so the openings get real shadows.
-    // Position = direction only; fitShadowCameras() sets distance + target.
+    // Even light rig, so the model is lit nicely from every side the camera can orbit to:
+    // the three directional lights sit 120° apart around the model (azimuth 35° / 155° / 275°,
+    // measured as atan2(x, z)), at different heights, with the ambient light and the camera
+    // spot on top. Positions = direction only; fitShadowCameras() sets distance + target.
+    //
+    // Sun 1 (key): azimuth 35°, ~45° high.
     keyLight = new THREE.DirectionalLight(0xffffff, 4);
-    keyLight.position.set(5.5, 6.5, -3);
+    keyLight.position.set(3.65, 6.36, 5.21);
     keyLight.castShadow = true;
     keyLight.shadow.mapSize.set(4096, 4096);
     keyLight.shadow.bias = -0.0003;
@@ -345,9 +264,10 @@ function initRenderer() {
     keyLight.shadow.radius = 4;                      // edge softness (was 2)
     scene.add(keyLight, keyLight.target);
 
-    // Fill: casts a (softer) shadow too, from the shaded side
-    fillLight = new THREE.DirectionalLight(0x3a5a8f, 0.3);
-    fillLight.position.set(-6, 3, 5);
+    // Fill: azimuth 275°, ~35° high; cool and softer than the suns, but strong enough to
+    // model the side the suns miss (was a faint 0.3 in dark blue). Casts a soft shadow too.
+    fillLight = new THREE.DirectionalLight(0x8fb0e0, 2);
+    fillLight.position.set(-7.34, 5.16, 0.64);
     fillLight.castShadow = true;
     fillLight.shadow.mapSize.set(2048, 2048);        // half the key resolution: cheaper, fill shadows are soft anyway
     fillLight.shadow.bias = -0.0003;
@@ -355,9 +275,9 @@ function initRenderer() {
     fillLight.shadow.radius = 6;                     // was 3
     scene.add(fillLight, fillLight.target);          // target must be in the scene to take effect
 
-    // Sun 2: from the other side and lower, so its shadows cross the first sun's.
-    sun2Light = new THREE.DirectionalLight(0xd6d6d6, 6.5);
-    sun2Light.position.set(4.8, 3, 7.7);
+    // Sun 2: azimuth 155°, ~30° high (lower, so its shadows cross the first sun's).
+    sun2Light = new THREE.DirectionalLight(0xd6d6d6, 5);
+    sun2Light.position.set(3.3, 4.5, -7.06);
     sun2Light.castShadow = true;
     sun2Light.shadow.mapSize.set(4096, 4096);
     sun2Light.shadow.bias = -0.0003;
@@ -376,34 +296,92 @@ tuneShadow(fillLight, 0.1, -0.001);       // 2048 map + low angle
 }
 
 
-// Centre of the whole model in modelRoot's local space (measured unrotated).
-// The table rotation pivots around it instead of around the scene origin.
-const modelCenter = new THREE.Vector3();
+const modelCenter = new THREE.Vector3();               // pivot of the camera orbit, see computeModelCenter()
 
-function computeModelCenter() {
-    const savedRot = modelRoot.rotation.y;
-    const savedPos = modelRoot.position.clone();
-    modelRoot.rotation.y = 0;
-    modelRoot.position.set(0, 0, 0);
-    modelRoot.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(modelRoot);
-    box.getCenter(modelCenter);
-    floorY = box.min.y;                  // ← new: floor of the whole model
-    modelRoot.rotation.y = savedRot;
-    modelRoot.position.copy(savedPos);
-    applyRotationPivot();
+// Makes the GPU do its one-time work now instead of at the first "show everything" step:
+// shader compilation, geometry / texture upload and shadow-map allocation only happen for objects
+// that are actually rendered. So: show every mesh, switch frustum culling off, render, restore.
+async function warmUpScene() {
+    const t0 = performance.now();
+    const prevVisible = new Map();
+    const prevCulled = new Map();
+
+    modelRoot.traverse((n) => {
+        prevVisible.set(n, n.visible);
+        if (n.isMesh) { prevCulled.set(n, n.frustumCulled); n.frustumCulled = false; }
+        if (!n.isPoints) n.visible = true;        // Rhino "Punkte" markers stay hidden
+    });
+
+    try {
+        if (renderer.compileAsync) await renderer.compileAsync(scene, camera);
+        else renderer.compile(scene, camera);
+        renderer.render(scene, camera);
+        renderer.render(scene, camera);           // second pass: shadow maps are ready for the first real frame
+        getHazardBodies();                        // lazy occlusion data, built now instead of on the first marker test
+    } catch (err) {
+        console.warn('[preload] warm-up failed:', err);
+    } finally {
+        prevVisible.forEach((v, n) => { n.visible = v; });
+        prevCulled.forEach((v, n) => { n.frustumCulled = v; });
+    }
+    console.log(`[preload] scene warmed up in ${Math.round(performance.now() - t0)} ms`);
 }
 
-// Yaw about the vertical axis through modelCenter: R·(p − c) + c = R·p + (c − R·c).
-// Local positions (hotspots etc.) stay valid because only modelRoot's transform changes.
-function applyRotationPivot() {
-    const th = modelRoot.rotation.y;
-    const cos = Math.cos(th), sin = Math.sin(th);
-    modelRoot.position.set(
-        modelCenter.x - (cos * modelCenter.x + sin * modelCenter.z),
-        0,
-        modelCenter.z - (-sin * modelCenter.x + cos * modelCenter.z),
-    );
+// Pivot of the camera orbit (world space) = centre of the BUILDING. The huge ground layer (Grundfläche)
+// and the safety net are left out: if the ground is not centred under the building they would pull the
+// pivot away from it. Also records floorY. Call once after loading (the model never moves afterwards).
+function computeModelCenter() {
+    modelRoot.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(modelRoot);
+    floorY = box.min.y;                                    // lowest point of the whole model, incl. ground
+
+    const building = new THREE.Box3();
+    const meshBox = new THREE.Box3();
+    modelRoot.traverse((n) => {
+        if (!n.isMesh || n.userData.isSafetyNet) return;
+        const label = layerInfo.get(n.userData.layerKey)?.label ?? '';
+        if (GROUND_LABEL_RE.test(label)) return;
+        if (!n.geometry.boundingBox) n.geometry.computeBoundingBox();
+        building.union(meshBox.copy(n.geometry.boundingBox).applyMatrix4(n.matrixWorld));
+    });
+    (building.isEmpty() ? box : building).getCenter(modelCenter);
+    console.log('[orbit] pivot', modelCenter.toArray().map((v) => +v.toFixed(2)),
+        building.isEmpty() ? '(whole model)' : '(building only)');
+}
+
+// ----------------------------------------------------------------------------
+// Lights and shadows
+// ----------------------------------------------------------------------------
+function shadowTypeName(type) {
+    for (const [name, t] of Object.entries(SHADOW_TYPES)) {
+        if (t === type) return name;
+    }
+    return 'PCF Soft';
+}
+
+function applyShadowType(name) {
+    const type = SHADOW_TYPES[name];
+    if (type === undefined || type === renderer.shadowMap.type) return;
+
+    renderer.shadowMap.type = type;
+    renderer.shadowMap.needsUpdate = true;
+
+    // Materials need recompiling when the shadow sampling changes.
+    scene.traverse((obj) => {
+        if (!obj.material) return;
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        mats.forEach((m) => { if (m) m.needsUpdate = true; });
+    });
+}
+
+function applyShadowIntensity(light, v) {
+    // LightShadow.intensity requires three.js r165+
+    if (!('intensity' in light.shadow)) {
+        console.warn('[shadows] shadow.intensity not supported by this three.js version');
+        return;
+    }
+    light.shadow.intensity = v;
+    light.shadow.needsUpdate = true;
 }
 
 function fitShadowCameras() {
@@ -416,12 +394,12 @@ function fitShadowCameras() {
     modelRoot.traverse((n) => {
         if (!n.isMesh || n.userData.isSafetyNet) return;
         const label = layerInfo.get(n.userData.layerKey)?.label ?? '';
-        if (/grundfl.{1,3}che/i.test(label)) return;       // skip the ground
+        if (GROUND_LABEL_RE.test(label)) return;       // skip the ground
         box.union(tmpBox.setFromObject(n));
     });
     if (box.isEmpty()) box.setFromObject(modelRoot);       // fallback: no layers found
     const c = box.getCenter(new THREE.Vector3());
-    const R = box.getSize(new THREE.Vector3()).length() / 2;   // sphere around the model: covers every table rotation
+    const R = box.getSize(new THREE.Vector3()).length() / 2;   // sphere around the building: covers every camera orbit angle
     console.log(`[shadow] R=${R.toFixed(2)}  texel=${((2 * R) / 4096).toFixed(4)}`);
 
     // All lights: placed at distance 2R from the model centre, aiming at it,
@@ -641,7 +619,7 @@ function registerLayers(root, modelId) {
         // ----------------------------------------------------
         // Ground layer -> grey
         // ----------------------------------------------------
-        if (info.label && /grundfl.{1,3}che/i.test(info.label)) {
+        if (info.label && GROUND_LABEL_RE.test(info.label)) {
             node.material = Array.isArray(node.material)
                 ? node.material.map((m) => { const c = m.clone(); c.color.set(envColors.ground); return c; })
                 : (() => { const c = node.material.clone(); c.color.set(envColors.ground); return c; })();
@@ -843,7 +821,6 @@ function indexParts() {
 }
 
 
-let safetyNetMaterial = null;
 // Texture repeats per net orientation. Lower number = coarser net.
 const NET_REPEAT = {horizontal: 8, vertical: 2};
 const safetyNetMaterials = {};
@@ -1252,12 +1229,6 @@ function keepCameraAboveFloor() {
 }
 
 
-function lerpAngle(current, target, t) {
-    let d = (target - current) % (Math.PI * 2);
-    if (d > Math.PI) d -= Math.PI * 2;
-    if (d < -Math.PI) d += Math.PI * 2;
-    return current + d * t;
-}
 
 // ----------------------------------------------------------------------------
 // Hotspots
@@ -1341,8 +1312,6 @@ const OWN_BODY_TOL_FRAC = 0.03;
 const occRaycaster = new THREE.Raycaster();
 const _occOrigin = new THREE.Vector3();
 const _occDir = new THREE.Vector3();
-let occluders = [];
-let occludersDirty = true;                // set on step / layer changes
 let lastOcclusionTime = 0;
 
 function isVisibleInHierarchy(node) {
@@ -1364,7 +1333,7 @@ function isHazardMesh(node) {
 }
 
 // Hazard bodies with their bounding boxes in modelRoot space (the space of the marker
-// positions, so table rotation does not matter). Built lazily, reset by indexBodies().
+// positions). Built lazily, reset by indexBodies().
 function getHazardBodies() {
     if (hazardBodies) return hazardBodies;
 
@@ -1413,61 +1382,6 @@ function ownBodyMeshes(item) {
     return own;
 }
 
-let groundPlane = null;
-
-function addGroundPlane() {
-    modelRoot.updateMatrixWorld(true);
-
-    // The disc = the widest, flattest mesh in the model.
-    const box = new THREE.Box3();
-    const size = new THREE.Vector3();
-    let disc = null, discBox = null, bestArea = 0;
-
-    modelRoot.traverse((n) => {
-        if (!n.isMesh || n === clickMarker || n.userData.isSafetyNet) return;
-        box.setFromObject(n);
-        box.getSize(size);
-        const flat = size.y < Math.max(size.x, size.z) * 0.1;
-        const area = size.x * size.z;
-        if (flat && area > bestArea) { disc = n; bestArea = area; discBox = box.clone(); }
-    });
-
-    if (!disc) { console.warn('[ground] no flat base mesh found'); return; }
-    console.log('[ground] using', disc.name || disc.uuid);
-
-    // Disc centre / radius / top height in modelRoot's local space
-    const cWorld = discBox.getCenter(new THREE.Vector3());
-    cWorld.y = discBox.max.y;
-    const c = modelRoot.worldToLocal(cWorld.clone());
-    discBox.getSize(size);
-    const radius = Math.max(size.x, size.z) / 2 / MODEL_SCALE;
-
-    const src = Array.isArray(disc.material) ? disc.material[0] : disc.material;
-    const mat = src.clone();
-    mat.map = null;
-    mat.side = THREE.DoubleSide;
-    mat.polygonOffset = true;             // sits behind the disc → no z-fighting in the overlap
-    mat.polygonOffsetFactor = 2;
-    mat.polygonOffsetUnits = 2;
-
-    // Ring: hole = disc outline, outer edge = far away
-    const inner = radius * 0.97;          // slides ~3 % under the disc, so the seam is covered by the disc
-    const geo = new THREE.RingGeometry(inner, 4000 / MODEL_SCALE, 256, 1);
-
-    groundPlane = new THREE.Mesh(geo, mat);
-    groundPlane.rotation.x = -Math.PI / 2;
-    groundPlane.position.copy(c);         // local to modelRoot, follows the table rotation
-    // Flush with the ground model: top face exactly at the disc's top, minus a hair so
-    // the overlap under the disc never z-fights (the polygon offset above does the rest).
-    groundPlane.position.y -= radius * 0.0015;
-    // No shadow reception: the shadow map only covers the model, so on the huge outer
-    // plane it produced blocky / dotted patches. The disc itself still gets shadows.
-    groundPlane.receiveShadow = false;
-    groundPlane.name = 'ground-plane';
-    modelRoot.add(groundPlane);
-}
-
-
 // Solid, visible meshes that can hide a marker.
 function rebuildOccluders() {
     occluders = [];
@@ -1498,7 +1412,6 @@ function isOccluded(worldPos, own = null) {
 }
 
 function updateHotspots() {
-    console.log('camera start ', camera.position);
     if (activeHotspots.size === 0) return;
     const w = stageEl.clientWidth;
     const h = stageEl.clientHeight;
@@ -1564,10 +1477,34 @@ function updateHotspots() {
             item.el.classList.toggle('occluded', item.occluded);
         }
     });
-    console.log('camera end', camera.position);
 }
 
 // Overlay -------------------------------------------------------------------
+
+// Danger hotspot: triangle with "!" (colour comes from the hotspot definition).
+function dangerSvg(color) {
+    return '<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">' +
+        `<path d="M20 4 L37.5 34.5 H2.5 Z" fill="${color}" stroke="#ffffff" stroke-width="3" stroke-linejoin="round"/>` +
+        '<rect x="18.3" y="14" width="3.4" height="11" rx="1.7" fill="#ffffff"/>' +
+        '<circle cx="20" cy="29.2" r="2" fill="#ffffff"/>' +
+        '</svg>';
+}
+
+// Info hotspot: round white marker with an "i".
+const INFO_SVG =
+    '<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">' +
+    '<circle cx="20" cy="20" r="18" fill="#ffffff" stroke="#9aa3ad" stroke-width="3"/>' +
+    '<circle cx="20" cy="12.5" r="2.6" fill="#33404d"/>' +
+    '<rect x="18" y="17" width="4" height="12.5" rx="2" fill="#33404d"/>' +
+    '</svg>';
+
+// Default hotspot marker: cyan circle with a white smiley face.
+const SMILEY_SVG =
+    '<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">' +
+    '<circle cx="20" cy="20" r="18" fill="#00d8f0" stroke="#0aa9c4" stroke-width="3"/>' +
+    '<circle cx="20" cy="14.5" r="3.2" fill="#ffffff"/>' +
+    '<path d="M12 22 q8 7 16 0" stroke="#ffffff" stroke-width="3.4" fill="none" stroke-linecap="round"/>' +
+    '</svg>';
 
 function hotspotSvg(def) {
     if (def.kind === 'danger') return dangerSvg(def.color ?? '#e53935');
@@ -1592,9 +1529,45 @@ function onHotspotClick(id, def) {
     openHotspotOverlay(def);
 }
 
+function openHotspotOverlay(def) {
+    $('hotspot-overlay-title').textContent = def.title ?? '';
+
+    const textEl = $('hotspot-overlay-text');
+    textEl.replaceChildren();
+    (def.text ?? '').split('\n').filter((l) => l.trim()).forEach((line) => {
+        const p = document.createElement('p');
+        p.textContent = line.trim();
+        textEl.appendChild(p);
+    });
+
+    const mediaEl = $('hotspot-overlay-media');
+    mediaEl.replaceChildren();
+    if (def.video) {
+        const v = document.createElement('video');
+        v.src = def.video;
+        v.controls = true;
+        v.playsInline = true;
+        mediaEl.appendChild(v);
+        v.play().catch(() => {});
+    } else {
+        (def.images ?? []).forEach((src) => {
+            const img = document.createElement('img');
+            img.src = src;
+            img.decoding = 'async';
+            mediaEl.appendChild(img);
+        });
+    }
+
+    overlayEl.style.display = 'flex';
+}
+
+function closeHotspotOverlay() {
+    overlayEl.style.display = 'none';
+    overlayEl.querySelector('video')?.pause();
+}
+
 // Info box (left) -------------------------------------------------------------
-// 3 × { title, image }. While it is open the 3D view is shifted right by half of
-// the box width (see applyViewShift) so the building is not covered.
+// 3 × { title, image } shown on the left of the 3D view.
 function initInfoBox() {
     if (getComputedStyle(stageEl).position === 'static') stageEl.style.position = 'relative';
     infoBoxEl = document.createElement('aside');
@@ -1750,16 +1723,10 @@ function initWebsiteOverlay() {
                 ×
             </button>
 
-            <iframe
-                id="website-frame"
-                loading="lazy">
-            </iframe>
         </div>
     `;
 
     document.body.appendChild(websiteOverlayEl);
-
-    websiteFrameEl = document.getElementById('website-frame');
 
     document
         .getElementById('website-overlay-close')
@@ -1771,23 +1738,52 @@ function initWebsiteOverlay() {
         }
     });
 
-    // Input inside the iframe doesn't bubble to this page: forward it to the idle timer.
-    websiteFrameEl.addEventListener('load', () => {
-        try {
-            ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart'].forEach((ev) =>
-                websiteFrameEl.contentWindow.addEventListener(ev, markActivity, {passive: true}));
-        } catch (e) { /* cross-origin page: not possible, the timer runs as normal */ }
+}
+
+// One iframe per page, created once and kept loaded: opening the overlay then only shows it.
+function getWebsiteFrame(url) {
+    let f = websiteFrames.get(url);
+    if (f) return f;
+
+    f = document.createElement('iframe');
+    f.className = 'website-frame';
+    f.loadedPromise = new Promise((resolve) => {
+        f.addEventListener('load', () => {
+            // Input inside the iframe doesn't bubble to this page: forward it to the idle timer.
+            try {
+                ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart'].forEach((ev) =>
+                    f.contentWindow.addEventListener(ev, markActivity, {passive: true}));
+            } catch (e) { /* cross-origin page: not possible, the timer runs as normal */ }
+            resolve();
+        }, {once: true});
     });
+    websiteOverlayEl.querySelector('.website-overlay-content').appendChild(f);
+    f.setAttribute('src', url);
+    websiteFrames.set(url, f);
+    return f;
+}
+
+// Loads every page the overlay can show while the loading screen is up (max. `timeoutMs`, so an
+// unreachable page can never block the start). The overlay is laid out but invisible meanwhile,
+// so pages that measure their size on load get the real one.
+async function preloadWebsites(urls = [WEBSITE_URL, '/clickdummy', '/clickdummy2'], timeoutMs = 8000) {
+    const t0 = performance.now();
+    websiteOverlayEl.classList.add('preloading');
+    const frames = urls.map(getWebsiteFrame);
+    await Promise.race([
+        Promise.all(frames.map((f) => f.loadedPromise)),
+        new Promise((r) => setTimeout(r, timeoutMs)),
+    ]);
+    websiteOverlayEl.classList.remove('preloading');
+    console.log(`[preload] ${urls.length} pages in ${Math.round(performance.now() - t0)} ms`);
 }
 
 function openWebsiteOverlay(url = WEBSITE_URL) {
 
     closeInfoBox();
 
-    // compare the attribute, not .src (which is always the resolved absolute URL)
-    if (websiteFrameEl.getAttribute('src') !== url) {
-        websiteFrameEl.setAttribute('src', url);
-    }
+    websiteFrameEl = getWebsiteFrame(url);       // already loaded by preloadWebsites() (created now otherwise)
+    websiteFrames.forEach((f) => f.classList.toggle('active', f === websiteFrameEl));
 
     websiteOverlayEl.style.display = 'flex';
 }
@@ -1798,20 +1794,6 @@ function closeWebsiteOverlay() {
     websiteOverlayEl.style.display = 'none';
 }
 
-
-// Moves the rendered scene to the right by half the box width, smoothly.
-function applyViewShift(dt) {
-    const w = stageEl.clientWidth, h = stageEl.clientHeight;
-    const target = 0
-    viewShift += (target - viewShift) * (1 - Math.exp(-8 * dt));
-    if (Math.abs(target - viewShift) < 0.3) viewShift = target;
-
-    if (viewShift === lastShift && w === lastViewW && h === lastViewH) return;
-    lastShift = viewShift; lastViewW = w; lastViewH = h;
-
-    if (viewShift === 0) camera.clearViewOffset();
-    else camera.setViewOffset(w, h, -viewShift, 0, w, h);
-}
 
 // Screensaver (step 0) --------------------------------------------------------
 function initScreensaver() {
@@ -1867,43 +1849,6 @@ function injectStyles() {
         #btn-clickdummy img { position: relative; width: 46%; height: 46%; object-fit: contain; }
     `;
     document.head.appendChild(st);
-}
-
-function openHotspotOverlay(def) {
-    $('hotspot-overlay-title').textContent = def.title ?? '';
-
-    const textEl = $('hotspot-overlay-text');
-    textEl.replaceChildren();
-    (def.text ?? '').split('\n').filter((l) => l.trim()).forEach((line) => {
-        const p = document.createElement('p');
-        p.textContent = line.trim();
-        textEl.appendChild(p);
-    });
-
-    const mediaEl = $('hotspot-overlay-media');
-    mediaEl.replaceChildren();
-    if (def.video) {
-        const v = document.createElement('video');
-        v.src = def.video;
-        v.controls = true;
-        v.playsInline = true;
-        mediaEl.appendChild(v);
-        v.play().catch(() => {});
-    } else {
-        (def.images ?? []).forEach((src) => {
-            const img = document.createElement('img');
-            img.src = src;
-            img.decoding = 'async';
-            mediaEl.appendChild(img);
-        });
-    }
-
-    overlayEl.style.display = 'flex';
-}
-
-function closeHotspotOverlay() {
-    overlayEl.style.display = 'none';
-    overlayEl.querySelector('video')?.pause();
 }
 
 // ----------------------------------------------------------------------------
@@ -1998,24 +1943,25 @@ function initUI() {
     window.addEventListener('keydown', (e) => {
         if (!flow) return;
 
+        // Typing / pasting in a text field (e.g. the settings import box): no shortcuts at all,
+        // otherwise arrow keys, D, F, X, Y … would navigate, toggle panels or orbit the camera.
+        const tgt = e.target;
+        if (tgt instanceof HTMLElement &&
+            (tgt.isContentEditable || tgt.tagName === 'TEXTAREA' ||
+             (tgt.tagName === 'INPUT' && /^(text|number|search)$/.test(tgt.type)))) return;
+
         // Simulated input, checked by the key's label (e.key) so it is the same on QWERTY and QWERTZ.
         // Takes priority over the debug fly-keys below.
-        //   X / Y : simulated encoder angle → turns the MODEL (+step / −step)
-        //   C / V : orbits the CAMERA around the model (left / right). Shift+C still logs the camera pose.
+        //   X / Y : simulated encoder angle (+step / −step) → turntable orbit of the CAMERA
+        //   C / V : manual camera orbit around the model (left / right). Shift+C logs the camera pose.
         const simKey = e.key?.toLowerCase();
         const isEncKey = simKey === 'x' || simKey === 'y';
         const isCamKey = (simKey === 'c' || simKey === 'v') && !e.shiftKey;
         if ((isEncKey || isCamKey) && !e.ctrlKey && !e.metaKey && !e.altKey) {
-            const t = e.target;
-            const typing = t instanceof HTMLElement &&
-                (t.isContentEditable || t.tagName === 'TEXTAREA' ||
-                 (t.tagName === 'INPUT' && /^(text|number|search)$/.test(t.type)));
-            if (!typing) {
-                if (isEncKey) simulateEncoder(simKey === 'x' ? 1 : -1);
-                else simulateCameraOrbit(simKey === 'v' ? 1 : -1);
-                e.preventDefault();
-                return;
-            }
+            if (isEncKey) simulateEncoder(simKey === 'x' ? 1 : -1);
+            else simulateCameraOrbit(simKey === 'v' ? 1 : -1);
+            e.preventDefault();
+            return;
         }
 
         // Debug fly-keys: U/J forward/back, H/K left/right, I/Z up/down.
@@ -2074,15 +2020,18 @@ function initDebugState() {
 function getState() {
     return {
         camera: {
-            azimuth: debugCam.azimuth,
+            // saved without the live turntable orbit (that comes from the Python angle, not from the pose)
+            azimuth: THREE.MathUtils.euclideanModulo(debugCam.azimuth - turnApplied + 180, 360) - 180,
             elevation: debugCam.elevation,
             distance: debugCam.distance,
-            target: controls.target.toArray(),
+            // (no orbit applied → plain copy: getState() also runs before modelCenter exists, at start-up)
+            target: (turnApplied ? orbitPoint(controls.target.clone(), -turnApplied) : controls.target).toArray(),
         },
         move: {
             speed: debugMove.speed,
         },
         encoderOffset: encoderOffsetDeg,
+        lightsRev: 2,                // even light rig defaults: older saved states keep the new light positions / intensities
         camOrbit: camOrbitDeg,       // the saved camera pose already includes this orbit
         key: {
             intensity: keyLight.intensity,
@@ -2126,29 +2075,33 @@ function applyState(state) {
         debugCam.distance = state.camera.distance ?? debugCam.distance;
         if (Array.isArray(state.camera.target)) controls.target.fromArray(state.camera.target);
         applyCameraFromSpherical();
+        turnApplied = 0;                     // the saved pose has no turntable orbit; animate() eases it back in
     }
     // the restored camera pose already contains the orbit: only remember its angle (no rotating again)
-    if (typeof state.camOrbit === 'number') camOrbitDeg = state.camOrbit;
+    if (typeof state.camOrbit === 'number') camOrbitDeg = camOrbitTargetDeg = state.camOrbit;
     if (state.move && typeof state.move.speed === 'number') {
         debugMove.speed = state.move.speed;
     }
     if (typeof state.encoderOffset === 'number') {
         encoderOffsetDeg = state.encoderOffset;
-        applyEncoderOffset();
+        applyTurntableTargets();
     }
+    // Light positions / intensities: states saved before the even light rig (no lightsRev) are ignored
+    // so the new rig shows up; they get replaced the next time something is saved. Colours still apply.
+    const lightsCurrent = state.lightsRev === 2;
     if (state.key) {
-        if (typeof state.key.intensity === 'number') keyLight.intensity = state.key.intensity;
-        if (Array.isArray(state.key.position)) keyLight.position.fromArray(state.key.position);
+        if (lightsCurrent && typeof state.key.intensity === 'number') keyLight.intensity = state.key.intensity;
+        if (lightsCurrent && Array.isArray(state.key.position)) keyLight.position.fromArray(state.key.position);
         if (state.key.color) keyLight.color.set(state.key.color);
     }
     if (state.fill) {
-        if (typeof state.fill.intensity === 'number') fillLight.intensity = state.fill.intensity;
-        if (Array.isArray(state.fill.position)) fillLight.position.fromArray(state.fill.position);
+        if (lightsCurrent && typeof state.fill.intensity === 'number') fillLight.intensity = state.fill.intensity;
+        if (lightsCurrent && Array.isArray(state.fill.position)) fillLight.position.fromArray(state.fill.position);
         if (state.fill.color) fillLight.color.set(state.fill.color);
     }
     if (state.sun2) {
-        if (typeof state.sun2.intensity === 'number') sun2Light.intensity = state.sun2.intensity;
-        if (Array.isArray(state.sun2.position)) sun2Light.position.fromArray(state.sun2.position);
+        if (lightsCurrent && typeof state.sun2.intensity === 'number') sun2Light.intensity = state.sun2.intensity;
+        if (lightsCurrent && Array.isArray(state.sun2.position)) sun2Light.position.fromArray(state.sun2.position);
         if (state.sun2.color) sun2Light.color.set(state.sun2.color);
     }
     if (state.shadows) {
@@ -2217,6 +2170,52 @@ function loadSavedState() {
 
 function clearSavedState() {
     try { localStorage.removeItem(DEBUG_STORAGE_KEY); } catch (e) { /* ignore */ }
+}
+
+// ---- Export / import of all debug settings as one string -------------------------
+// "BGBAU1:" + base64 of the UTF-8 JSON of getState(): one line you can paste into a chat,
+// a file or another browser / machine. Plain JSON is accepted on import as well.
+const SETTINGS_PREFIX = 'BGBAU1:';
+
+function exportSettingsString() {
+    const bytes = new TextEncoder().encode(JSON.stringify(getState()));
+    let bin = '';
+    bytes.forEach((b) => { bin += String.fromCharCode(b); });
+    return SETTINGS_PREFIX + btoa(bin);
+}
+
+// Returns the state object, or throws an Error with a readable message.
+function parseSettingsString(text) {
+    const s = String(text ?? '').trim();
+    if (!s) throw new Error('nothing to import – paste a settings string first');
+
+    let json;
+    if (s.startsWith(SETTINGS_PREFIX)) {
+        try {
+            const bin = atob(s.slice(SETTINGS_PREFIX.length).replace(/\s+/g, ''));
+            json = new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+        } catch (e) {
+            throw new Error('the string is damaged (not valid base64)');
+        }
+    } else if (s.startsWith('{')) {
+        json = s;                            // plain JSON, e.g. from localStorage
+    } else {
+        throw new Error(`not a settings string (should start with "${SETTINGS_PREFIX}")`);
+    }
+
+    let state;
+    try { state = JSON.parse(json); } catch (e) { throw new Error('the string is damaged (not valid JSON)'); }
+
+    const known = new Set(Object.values(RESET_GROUPS).flatMap((g) => g.keys));
+    if (!state || typeof state !== 'object' || !Object.keys(state).some((k) => known.has(k))) {
+        throw new Error('no known settings found in the string');
+    }
+    return state;
+}
+
+async function copyTextToClipboard(text, fallbackEl) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (e) { /* e.g. plain http */ }
+    try { fallbackEl.focus(); fallbackEl.select(); return document.execCommand('copy'); } catch (e) { return false; }
 }
 
 // ---- Debug: light direction arrows ----------------------------------------
@@ -2544,10 +2543,10 @@ function buildDebugPanel() {
     ]));
 
     // ---- Simulated encoder input (same as the Python /stream angle) ----
-    debugPanel.appendChild(section('Simulate encoder (keys Y / X)'));
+    debugPanel.appendChild(section('Turntable (Python angle) · keys Y / X simulate it'));
     debugPanel.appendChild(slider('Offset °', -180, 180, 0.5,
-        () => encoderOffsetDeg, (v) => { encoderOffsetDeg = v; applyEncoderOffset(); }));
-    debugPanel.appendChild(hint('Offset: model rotation = Python angle + offset (saved).'));
+        () => encoderOffsetDeg, (v) => { encoderOffsetDeg = v; applyTurntableTargets(); }));
+    debugPanel.appendChild(hint('Angle = Python value + offset. It orbits the camera around the model (eased); the model never turns. (saved)'));
     debugPanel.appendChild(slider('Step °', 1, 45, 1,
         () => simEncoderStep, (v) => { simEncoderStep = v; }));
     debugPanel.appendChild(buttonRow([
@@ -2558,7 +2557,7 @@ function buildDebugPanel() {
     // ---- Camera orbit around the model (keys C / V) ----
     debugPanel.appendChild(section('Camera orbit (keys C / V)'));
     debugPanel.appendChild(slider('Orbit °', -180, 180, 0.5,
-        () => camOrbitDeg, (v) => { setCameraOrbit(v); }));
+        () => camOrbitTargetDeg, (v) => { setCameraOrbit(v); }));
     debugPanel.appendChild(slider('Step °', 1, 45, 1,
         () => camOrbitStep, (v) => { camOrbitStep = v; }));
     debugPanel.appendChild(hint('Camera swings around the model centre. Saved with the camera.'));
@@ -2744,10 +2743,56 @@ function buildDebugPanel() {
     layerSectionEl = document.createElement('div');
     debugPanel.appendChild(layerSectionEl);
 
+    // ---- Export / import all settings as one string ----
+    debugPanel.appendChild(section('Settings string (export / import)'));
+    const settingsBox = document.createElement('textarea');
+    settingsBox.rows = 4;
+    settingsBox.spellcheck = false;
+    settingsBox.placeholder = 'Export fills this box; paste a settings string here and press Import.';
+    settingsBox.style.cssText =
+        'width: 100%; box-sizing: border-box; margin: 4px 0; background: #222; color: #eee; ' +
+        'border: 1px solid #555; border-radius: 3px; padding: 4px; font: 10px/1.3 ui-monospace, monospace; ' +
+        'resize: vertical; user-select: text; -webkit-user-select: text;';   // body has user-select: none
+    debugPanel.appendChild(settingsBox);
+
+    const settingsStatus = document.createElement('div');
+    settingsStatus.style.cssText = 'margin: 2px 0; font-size: 10px; color: #888; min-height: 12px;';
+    const setSettingsStatus = (msg, ok = true) => {
+        settingsStatus.textContent = msg;
+        settingsStatus.style.color = ok ? '#7c7' : '#e66';
+    };
+
+    debugPanel.appendChild(buttonRow([
+        {label: 'Export (copy)', onClick: async () => {
+            settingsBox.value = exportSettingsString();
+            const copied = await copyTextToClipboard(settingsBox.value, settingsBox);
+            setSettingsStatus(copied
+                ? `exported ${settingsBox.value.length} characters, copied to the clipboard`
+                : `exported ${settingsBox.value.length} characters – copy it from the box`);
+        }},
+        {label: 'Import', onClick: () => {
+            try {
+                applyState(parseSettingsString(settingsBox.value));
+                saveState();                 // keep it after a reload
+                setSettingsStatus('imported and saved');
+            } catch (err) {
+                setSettingsStatus(err.message, false);
+            }
+        }},
+    ]));
+    debugPanel.appendChild(settingsStatus);
+    debugPanel.appendChild(hint('Import replaces the groups contained in the string; the rest stays as it is.'));
+
+    // ---- Reset: tick the groups that "Reset selected" should restore to their defaults ----
+    debugPanel.appendChild(section('Reset: what to restore'));
+    Object.entries(RESET_GROUPS).forEach(([id, g]) => {
+        debugPanel.appendChild(checkboxRow(g.label, () => resetSel[id], (on) => { resetSel[id] = on; }));
+    });
+
     // ---- Actions ----
     debugPanel.appendChild(buttonRow([
         {label: 'Log values', onClick: logDebugValues},
-        {label: 'Reset to defaults', onClick: resetDebugState},
+        {label: 'Reset selected', onClick: resetDebugState},
     ]));
     debugPanel.appendChild(buttonRow([
         {label: 'Print all bodies to console', onClick: logAllBodies},
@@ -2937,9 +2982,26 @@ function refreshDebugRows() {
     debugChecks.forEach(({ cb, getValue }) => { cb.checked = !!getValue(); });
 }
 
+// Restores the groups ticked in the "Reset: what to restore" checkboxes (RESET_GROUPS / resetSel).
+// All ticked = the old full reset (also forgets the saved state); otherwise only the keys of the
+// ticked groups go back to DEFAULTS and the result is saved, so the other groups keep their values.
 function resetDebugState() {
-    clearSavedState();
-    if (DEFAULTS) applyState(DEFAULTS);
+    if (!DEFAULTS) return;
+    const ids = Object.keys(RESET_GROUPS).filter((id) => resetSel[id]);
+    if (ids.length === 0) return;
+
+    if (ids.length === Object.keys(RESET_GROUPS).length) {
+        clearSavedState();
+        applyState(DEFAULTS);
+        return;
+    }
+
+    const partial = {};
+    ids.forEach((id) => RESET_GROUPS[id].keys.forEach((k) => {
+        if (k in DEFAULTS) partial[k] = DEFAULTS[k];
+    }));
+    applyState(partial);
+    saveState();
 }
 
 // ---- Spherical <-> cartesian around controls.target ---------------------
@@ -3463,13 +3525,6 @@ function logLayerPositions() {
 // Rhino points load as THREE.Points (not meshes), so they are not in layerInfo;
 // we walk the whole scene graph and read each object's layerIndex instead.
 // ----------------------------------------------------------------------------
-const POINT_LAYERS = [
-    'Punkte Absturzkante Dach',
-    'Punkte Absturzkante an Wandöffnung',
-    'Punkte Absturz in Konstruktion',
-    'Punkte Absturzkante an Bodenöffnung',
-];
-
 function logPointLayerPositions() {
     const centers = collectPunkteCenters();
     if (centers.size === 0) {
@@ -3577,44 +3632,63 @@ function updateInfoOverlay() {
 
     modelRoot.updateMatrixWorld();
     _infoVec.setFromMatrixPosition(modelRoot.matrixWorld);
-    const norm = THREE.MathUtils.radToDeg(modelRoot.rotation.y) % 360;
-    const rotDeg = ((norm + 540) % 360) - 180;              // wrap to -180..180
+    const wrap = (d) => THREE.MathUtils.euclideanModulo(d + 180, 360) - 180;   // −180…180
 
     el.textContent =
+        `build:  ${BUILD_STAMP}\n` +
         `model:  ${CONFIG.models.map((m) => m.id).join(', ')}\n` +
         `position: ${_infoVec.x.toFixed(3)}, ${_infoVec.y.toFixed(3)}, ${_infoVec.z.toFixed(3)}\n` +
-        `rotation Y: ${rotDeg.toFixed(2)}°   target: ${THREE.MathUtils.radToDeg(targetYaw).toFixed(2)}°\n` +
+        `turntable orbit: ${wrap(turnApplied).toFixed(2)}°   target: ${wrap(turnTargetDeg).toFixed(2)}°\n` +
+        `button orbit:    ${wrap(camOrbitDeg).toFixed(2)}°   target: ${wrap(camOrbitTargetDeg).toFixed(2)}°\n` +
         `camera: ${camera.position.x.toFixed(2)}, ${camera.position.y.toFixed(2)}, ${camera.position.z.toFixed(2)}`;
 }
 
 // ----------------------------------------------------------------------------
-// Table rotation (encoder) — unchanged behaviour: /stream sends the angle in °
+// Turntable input and camera orbit
 // ----------------------------------------------------------------------------
-// One encoder reading in degrees. Used by the /stream handler below AND by the simulated
-// input (keys X / Y, debug panel), so the simulation takes exactly the same path:
+// The model and the lights never move. Two things swing the CAMERA around the vertical axis through
+// the building centre (modelCenter); both are eased in animate():
+//   • turntable: the Python angle (/stream, or keys X / Y) + offset, applied the OPPOSITE way round, so
+//     it looks as if the model were turning. Not part of the saved camera pose.
+//   • manual orbit: keys C / V and the debug slider. Part of the saved camera pose.
+
+// ---- Turntable (Python angle) ----
+
+// One encoder reading in degrees. Used by the /stream handler AND by the simulated input (keys X / Y,
+// debug panel), so the simulation takes exactly the same path:
 // deadband → activity timer → target angle → screensaver "model moved" trigger.
-function onEncoderDeg(deg) {
+function onEncoderDeg(deg, simulated = false) {
     if (freeMode) return;                              // free camera owns the view
     if (Number.isNaN(deg)) return;
+    if (simulated) lastSimInputMs = performance.now();
+    else if (performance.now() - lastSimInputMs < SIM_HOLD_MS) return;   // a real sensor must not fight the keys
 
-    // deadband: sensor noise below ENCODER_DEADBAND_DEG must not wiggle the model
+    // deadband: sensor noise below ENCODER_DEADBAND_DEG must not wiggle the view
     let dd = Math.abs(deg - lastAcceptedDeg) % 360;
-
     if (dd > 180) dd = 360 - dd;
     if (lastAcceptedDeg !== null && dd < ENCODER_DEADBAND_DEG) return;
     lastAcceptedDeg = deg;
 
     markActivity();
-    targetYaw = THREE.MathUtils.degToRad(deg + encoderOffsetDeg);
-    checkRotateTrigger(deg);        // screensaver: model moved → leave step 0 (raw value, offset is no movement)
+    applyTurntableTargets();
+    checkRotateTrigger(deg);        // screensaver: model moved → leave step 0 (raw value: the offset is no movement)
 }
 
-// Offset between the Python angle and the model rotation: model yaw = encoder angle + offset.
-// Re-applies the last accepted encoder value right away (0° if none has arrived yet).
-function applyEncoderOffset() {
-    targetYaw = THREE.MathUtils.degToRad((lastAcceptedDeg ?? 0) + encoderOffsetDeg);
+// Turntable target = −(last accepted encoder value + offset). Also called when the offset slider moves
+// (re-applies the last value right away; 0° if none has arrived yet).
+function applyTurntableTargets() {
+    turnTargetDeg = -((lastAcceptedDeg ?? 0) + encoderOffsetDeg);
 }
 
+// Eases the camera towards the orbit the turntable asks for.
+function updateTurntableOrbit(dt) {
+    if (freeMode || turnApplied === turnTargetDeg) return;    // the 360° camera is user-controlled
+    const {step, arrived} = orbitEaseStep(turnApplied, turnTargetDeg, dt);
+    rotateViewAbout(step);
+    turnApplied = arrived ? turnTargetDeg : turnApplied + step;
+}
+
+// Server-sent events from the Python component: "data: [123.45]" = angle in degrees.
 function initServerSentEvents() {
     if (!CONFIG.rotationFromEncoder) return;
 
@@ -3625,23 +3699,60 @@ function initServerSentEvents() {
     };
 }
 
-// Simulated Python input: key X turns the model by +step, key Y by −step
-// (flip the sign in simulateEncoder() if it turns the wrong way). Holding the key repeats.
-// ---- Camera orbit (keys C / V, debug panel) ---------------------------------------
-// Swings the camera AND its look-at target around the vertical axis through the model centre
-// by the difference to the current orbit angle. The view relative to the model is the same as
-// turning the model, but the lights stay fixed in the world. Positive = camera moves to the right.
-function setCameraOrbit(deg) {
-    const delta = deg - camOrbitDeg;
-    camOrbitDeg = deg;
-    if (!delta) return;
+// Simulated Python input: key X = +step, key Y = −step on the encoder angle (the camera follows, eased).
+// Flip the signs in the key handler if it turns the wrong way. Holding the key repeats.
+function simulateEncoder(dir) {
+    const cur = lastAcceptedDeg ?? 0;                  // continue from the last (raw) encoder value
+    const deg = (((cur + dir * simEncoderStep) % 360) + 360) % 360;
+    onEncoderDeg(deg, true);
+}
 
-    const a = THREE.MathUtils.degToRad(delta);
-    const rot = (p) => {
-        _orbV.set(p.x - modelCenter.x, 0, p.z - modelCenter.z).applyAxisAngle(_UP, a);
-        p.x = modelCenter.x + _orbV.x;
-        p.z = modelCenter.z + _orbV.z;
-    };
+// ---- Manual orbit (keys C / V, debug panel) ----
+
+// Positive = the camera moves to the right. Only sets the TARGET; updateButtonOrbit() eases the camera there.
+function setCameraOrbit(deg) {
+    camOrbitTargetDeg = deg;
+}
+
+// Eases the manual orbit towards its target the same way as the turntable.
+// camOrbitDeg = the part currently applied (it is part of the saved camera pose).
+function updateButtonOrbit(dt) {
+    if (camOrbitDeg === camOrbitTargetDeg) return;
+    const {step, arrived} = orbitEaseStep(camOrbitDeg, camOrbitTargetDeg, dt);
+    rotateViewAbout(step);
+    camOrbitDeg = arrived ? camOrbitTargetDeg : camOrbitDeg + step;
+}
+
+function simulateCameraOrbit(dir) {
+    markActivity();
+    const next = camOrbitTargetDeg + dir * camOrbitStep;  // from the target, so quick taps add up
+    setCameraOrbit(((next + 540) % 360) - 180);           // wrap to −180…180
+    refreshDebugRows();
+}
+
+// ---- Shared ----
+
+// One easing step (degrees) from `from` towards `to`, the shortest way round.
+// Frame-rate independent exponential smoothing; `arrived` = the rest of the way is < 0.012°.
+function orbitEaseStep(from, to, dt) {
+    const d = THREE.MathUtils.euclideanModulo(to - from + 180, 360) - 180;
+    if (Math.abs(d) < 0.012) return {step: d, arrived: true};
+    return {step: d * (1 - Math.exp(-rotationLerpSpeed * dt)), arrived: false};
+}
+
+// Rotates a point about the vertical axis through modelCenter (in place).
+function orbitPoint(p, deg) {
+    _orbV.set(p.x - modelCenter.x, 0, p.z - modelCenter.z)
+        .applyAxisAngle(_UP, THREE.MathUtils.degToRad(deg));
+    p.x = modelCenter.x + _orbV.x;
+    p.z = modelCenter.z + _orbV.z;
+    return p;
+}
+
+// Swings camera + look-at target (and the views stored for tweens / the 360° mode) about the model.
+function rotateViewAbout(deltaDeg) {
+    if (!deltaDeg) return;
+    const rot = (p) => orbitPoint(p, deltaDeg);
     rot(camera.position);
     rot(controls.target);
     if (camTween) { rot(camTween.fromPos); rot(camTween.fromTarget); rot(camTween.toPos); rot(camTween.toTarget); }
@@ -3652,19 +3763,6 @@ function setCameraOrbit(deg) {
     readCameraFromView();                    // keep the debug camera sliders in sync
 }
 
-function simulateCameraOrbit(dir) {
-    markActivity();
-    const next = camOrbitDeg + dir * camOrbitStep;
-    setCameraOrbit(((next + 540) % 360) - 180);          // wrap to −180…180
-    refreshDebugRows();
-}
-
-function simulateEncoder(dir) {
-    const cur = lastAcceptedDeg ?? 0;                  // continue from the last (raw) encoder value
-    const deg = (((cur + dir * simEncoderStep) % 360) + 360) % 360;
-    onEncoderDeg(deg);
-}
-
 // ----------------------------------------------------------------------------
 // Render loop
 // ----------------------------------------------------------------------------
@@ -3673,9 +3771,9 @@ function animate() {
     const dt = Math.min((now - lastFrameTime) / 1000, 0.1);
     lastFrameTime = now;
 
-    const t = 1 - Math.exp(-rotationLerpSpeed * dt);
-    modelRoot.rotation.y = lerpAngle(modelRoot.rotation.y, targetYaw, t);
-    applyRotationPivot();
+    // The model never rotates: the turntable and the C / V keys orbit the CAMERA around it (eased).
+    updateTurntableOrbit(dt);                // turntable (Python angle) → camera orbit
+    updateButtonOrbit(dt);                   // keys C / V, debug slider → camera orbit
 
     if (camTween) {
         const k = Math.min(1, (now - camTween.start) / camTween.ms);
@@ -3694,7 +3792,6 @@ function animate() {
     updateDebugMovement(dt);
     if (freeMode) keepCameraAboveFloor();
     controls.update();
-    applyViewShift(dt);
     modelRoot.updateMatrixWorld();
     updateHotspots();
     updateInfoOverlay();
@@ -3734,8 +3831,40 @@ function initIdleTimer() {
 }
 
 // ----------------------------------------------------------------------------
-// Colour helpers (Gefahrstoffe popups)
+// Colour helpers (Gefahrstoffe)
 // ----------------------------------------------------------------------------
+
+function gfBuildingColor(key) {
+    return gfColors[key] ?? GF_DEFAULTS[key] ?? '#4fb3f5';
+}
+
+function gfPopupColor(key) {
+    return gfPopupColors[key] ?? darkenHex(gfBuildingColor(key), GF_POPUP_DARKEN);
+}
+
+// Re-renders an open Gefahrstoffe popup, so debug colour changes show up immediately.
+function refreshOpenInfoBox() {
+    if (infoBoxOpen && infoBoxDef && Array.isArray(infoBoxDef.items)) openInfoBox(infoBoxDef);
+}
+
+
+function reapplyTint() {
+    if (!currentStep) return;
+    applyTransparency(currentStep);   // restores authored materials first
+    applyTint(currentStep);
+}
+
+function logGfColors() {
+    const keys = Object.keys(GF_DEFAULTS);
+    const lines = keys
+        .map((k) => `    ${k.replace('gf_', '')}: '${gfBuildingColor(k)}',`);
+    const popupLines = keys
+        .map((k) => `    ${k.replace('gf_', '')}: '${gfPopupColor(k)}',`);
+    const text = 'const GF = {\n' + lines.join('\n') + '\n};\n\n' +
+        'const GF_POPUP = {\n' + popupLines.join('\n') + '\n};';
+    console.log(text);
+    navigator.clipboard?.writeText(text).catch(() => {});
+}
 
 // mix a hex colour with white: amount 0 = unchanged, 1 = white
 function lightenHex(hex, amount) {
@@ -3757,3 +3886,42 @@ function textOn(hex) {
     const lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
     return lum > 0.55 ? '#0b2a55' : '#ffffff';
 }
+
+// ----------------------------------------------------------------------------
+// Bootstrap (last on purpose: every const / let above exists by the time this runs)
+// ----------------------------------------------------------------------------
+async function bootstrap() {
+    initRenderer();
+    initUI();
+    initDebugState();                 // seed defaults, then apply the saved debug values (if any)
+    buildDebugPanel();                // reads whatever state we ended up with
+
+    await loadModels();
+    computeModelCenter();             // camera-orbit pivot + floor height
+    assignNetMaterials();
+    renderLayerPanel();               // fill the "Layers" section of the debug panel
+    fitShadowCameras();
+
+    indexParts();
+    indexBodies();                    // bodies for the debug colour-group assignment
+    buildHotspots();
+    snapHazardMarkers();
+
+    flow = new StepFlow(CONFIG.steps, {startId: CONFIG.startStep, onChange: onStepChange});
+    flow.validate({parts: CONFIG.parts, hotspots: CONFIG.hotspots})
+        .forEach((p) => console.warn(`[steps] ${p}`));
+
+    // Behind the loading screen: GPU upload / shader compile and the iframe pages, so the first
+    // "show everything" step and the first website open do not stutter.
+    $('loading-progress-text').textContent = 'Szene wird vorbereitet …';
+    await warmUpScene();
+    await preloadWebsites();
+    $('loading-overlay').style.display = 'none';
+
+    flow.start();
+    initIdleTimer();
+    renderer.setAnimationLoop(animate);
+    initServerSentEvents();
+}
+
+bootstrap();
