@@ -222,7 +222,7 @@ export const CONFIG = {
     },
 
     models: [
-        {id: 'building', path: 'static/BGBAU/models/Building/Interface Gebaeude_update 5.3dm', scale: 1},
+        {id: 'building', path: 'static/BGBAU/models/Building/Interface Gebäude_update 6.3dm', scale: 1},
         // TBD: extra models/parts per category
     ],
 
