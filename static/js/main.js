@@ -1721,7 +1721,9 @@ function initWebsiteOverlay() {
         </div>
     `;
 
-    document.body.appendChild(websiteOverlayEl);
+    // Scoped to the stage (the 3D-view container), not the whole page, so it sits centered
+    // over the content and doesn't cover the surrounding kiosk chrome (bar, logo, etc.).
+    stageEl.appendChild(websiteOverlayEl);
 
     document
         .getElementById('website-overlay-close')

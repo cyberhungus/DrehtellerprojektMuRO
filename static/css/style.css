@@ -475,20 +475,22 @@ button { font-family: inherit; cursor: pointer; }
 #loading-progress-text { margin-top: 10px; font-size: 13px; opacity: 0.8; }
 
 
+/* Scoped to #stage (appended there in initWebsiteOverlay(), which is position:relative),
+   not the whole viewport, so it sits over the content only. The backdrop fills the stage;
+   the content box is inset from it on all four sides, giving equal margin top/bottom/left/right
+   while staying centered (an inset box is centered by construction — no flex needed). */
 #website-overlay {
-    position: fixed;
+    position: absolute;
     inset: 0;
     z-index: 9700;
     display: none;
-    justify-content: center;
-    align-items: center;
     background: rgba(0,0,0,.75);
 }
+#website-overlay.preloading { visibility: hidden; }   /* laid out, not shown, during preload */
 
 .website-overlay-content {
-    position: relative;
-    width: 92vw;
-    height: 92vh;
+    position: absolute;
+    inset: 20px;      /* distance to the stage's top / bottom / left / right */
     background: #fff;
     border-radius: 8px;
     overflow: hidden;
@@ -515,11 +517,17 @@ button { font-family: inherit; cursor: pointer; }
     cursor: pointer;
 }
 
-#website-frame {
+/* One iframe per preloaded page, all stacked in .website-overlay-content (see
+   getWebsiteFrame() in main.js); only the one matching the open URL is shown. */
+.website-frame {
+    position: absolute;
+    inset: 0;
     width: 100%;
     height: 100%;
     border: none;
+    display: none;
 }
+.website-frame.active { display: block; }
 
 #info-box {
     position: absolute;
