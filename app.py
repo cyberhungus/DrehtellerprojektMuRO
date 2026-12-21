@@ -46,7 +46,7 @@ CORS(app)
 
 # ---- Serial configuration ----
 SERIAL_BAUD = 115200
-SERIAL_PORT_FILTER = "11"      # e.g. "arduino" / "usb serial" to pick a specific port by description
+SERIAL_PORT_FILTER = ""      # e.g. "arduino" / "usb serial" to pick a specific port by description
 SENSOR_STALE_AFTER = 1.0       # seconds without a valid reading before the sensor counts as lost
 
 # ---- Angle configuration ----

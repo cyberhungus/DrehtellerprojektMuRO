@@ -83,6 +83,12 @@ let websiteBtnEl = null;
 let clickDummyBtnEl = null;
 let clickDummyUrl = null;                    // set per step: Absturz -> /clickdummy, Gefahren -> /clickdummy2
 
+// Serial-connection warning badge (top right of the stage), polled from /api/state (see Python's
+// debug_state["serial_connected"]). SERIAL_POLL_MS: how often we check; a missed/failed poll is
+// treated as "disconnected" rather than left showing a stale "connected" state.
+let serialWarningEl = null;
+const SERIAL_POLL_MS = 2000;
+
 
 let renderer, scene, camera, controls;
 let keyLight, fillLight, sun2Light;          // exposed for the debug panel
@@ -1792,6 +1798,38 @@ function closeWebsiteOverlay() {
 }
 
 
+// Serial-connection warning (top right of the stage) ------------------------
+// Polls Python's /api/state and shows a small badge whenever debug_state.serial_connected
+// is false (sensor not plugged in / port not found) — or whenever the poll itself fails,
+// since a kiosk with no answer at all is just as "no sensor" from the user's point of view.
+function initSerialWarning() {
+    serialWarningEl = document.createElement('div');
+    serialWarningEl.id = 'serial-warning';
+    serialWarningEl.textContent = 'Keine Sensorverbindung';
+    stageEl.appendChild(serialWarningEl);
+}
+
+function setSerialWarning(visible) {
+    serialWarningEl?.classList.toggle('visible', visible);
+}
+
+async function pollSerialStatus() {
+    try {
+        const res = await fetch('/api/state');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const state = await res.json();
+        setSerialWarning(!state.serial_connected);
+    } catch (e) {
+        setSerialWarning(true);     // no answer from the server: treat as disconnected
+    }
+}
+
+function startSerialStatusPolling() {
+    pollSerialStatus();                               // first check right away, don't wait a full interval
+    setInterval(pollSerialStatus, SERIAL_POLL_MS);
+}
+
+
 // Screensaver (step 0) --------------------------------------------------------
 function initScreensaver() {
     screensaverEl = document.createElement('div');
@@ -1936,6 +1974,7 @@ function initUI() {
     initScreensaver();
     initInfoBox();
     initWebsiteOverlay();
+    initSerialWarning();
 
     window.addEventListener('keydown', (e) => {
         if (!flow) return;
@@ -3899,6 +3938,7 @@ async function bootstrap() {
     initIdleTimer();
     renderer.setAnimationLoop(animate);
     initServerSentEvents();
+    startSerialStatusPolling();
 }
 
 bootstrap();

@@ -474,6 +474,33 @@ button { font-family: inherit; cursor: pointer; }
 #loading-bar-fill { width: 0; height: 100%; background: var(--cyan); transition: width 0.2s ease; }
 #loading-progress-text { margin-top: 10px; font-size: 13px; opacity: 0.8; }
 
+/* ---------- serial-connection warning ----------
+   Small pill, top right of the stage, shown while /api/state reports
+   serial_connected: false (see pollSerialStatus() in main.js). Sits above #step-actions
+   (z-index 5) so it stays readable even where the two would otherwise overlap. */
+#serial-warning {
+    position: absolute;
+    top: -50px;
+    right: 10px;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    background: #d32f2f;
+    color: #fff;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.25s ease;
+}
+#serial-warning.visible { opacity: 1; }
+#serial-warning::before { content: "⚠"; font-size: 15px; line-height: 1; }
+
 
 /* Scoped to #stage (appended there in initWebsiteOverlay(), which is position:relative),
    not the whole viewport, so it sits over the content only. The backdrop fills the stage;
