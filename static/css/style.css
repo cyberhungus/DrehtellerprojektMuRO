@@ -154,11 +154,22 @@
     --cyan: #00d8f0;
     --stage: #d3e6f5;
     --pill-bg: #555555;
-    --header-h: 59px;
-    --footer-h: 59px;
-    --menu-top: 59px;      /* distance of the menu from the top of the window (was 22px) */
+    /* Global UI scale multiplier (debug panel "UI Scale" slider, main.js applyUiScale()).
+       1 = as authored. Everything below that is sized in px (not vw/em/rem already
+       covered by the html{font-size} rule) multiplies this in via calc(). */
+    --ui-scale: 1;
+    --header-h: calc(59px * var(--ui-scale));
+    --footer-h: calc(59px * var(--ui-scale));
+    --menu-top: calc(59px * var(--ui-scale));      /* distance of the menu from the top of the window (was 22px) */
+    /* Base width the info box is given in JS (initInfoBox); kept as a variable so the
+       CSS rule below can re-scale it whenever --ui-scale changes, with no JS re-layout. */
+    --info-box-base-width: 360px;
     font-family: "Source Sans 3", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
 }
+
+/* Rem-based sizes (the Gefahrstoffe popup headings/rows, info-box title, etc.) scale
+   through the root font-size; px/vw/em sizes below are scaled explicitly via --ui-scale. */
+html { font-size: calc(16px * var(--ui-scale)); }
 
 * { box-sizing: border-box; }
 
@@ -190,20 +201,20 @@ button { font-family: inherit; cursor: pointer; }
 }
 
 #logo-placeholder {
-    width: 150px;
-    height: 38px;
+    width: calc(150px * var(--ui-scale));
+    height: calc(38px * var(--ui-scale));
     border: 2px dashed #9aa5b1;
     border-radius: 6px;
     background: transparent;
     color: #7b8794;
-    font-size: 13px;
+    font-size: calc(13px * var(--ui-scale));
     font-weight: 700;
     letter-spacing: 0.2em;
 }
 #logo-placeholder:active { background: #eef2f6; }
 #logo-placeholder.has-logo {
     width: auto;
-    height: 34px;
+    height: calc(34px * var(--ui-scale));
     padding: 0;
     border: none;
     border-radius: 0;
@@ -234,9 +245,9 @@ button { font-family: inherit; cursor: pointer; }
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    width: 22.6vw;
-    min-width: 280px;
-    font-size: clamp(14px, 1.18vw, 26px);
+    width: calc(22.6vw * var(--ui-scale));
+    min-width: calc(280px * var(--ui-scale));
+    font-size: calc(clamp(14px, 1.18vw, 26px) * var(--ui-scale));
     background: var(--blue-light);
     border: 2px solid var(--blue);
     border-right: none;
@@ -308,8 +319,8 @@ button { font-family: inherit; cursor: pointer; }
 #footer {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 0 16px;
+    gap: calc(10px * var(--ui-scale));
+    padding: 0 calc(16px * var(--ui-scale));
     background: var(--blue);
     color: #fff;
 }
@@ -318,8 +329,8 @@ button { font-family: inherit; cursor: pointer; }
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 38px;
-    height: 34px;
+    width: calc(38px * var(--ui-scale));
+    height: calc(34px * var(--ui-scale));
     padding: 0;
     border: 1px solid rgba(255, 255, 255, 0.35);
     border-radius: 6px;
@@ -327,11 +338,11 @@ button { font-family: inherit; cursor: pointer; }
     transition: background 0.15s ease, opacity 0.15s ease;
 }
 .bar-btn svg {
-    width: 22px;
-    height: 22px;
+    width: calc(22px * var(--ui-scale));
+    height: calc(22px * var(--ui-scale));
     fill: none;
     stroke: #fff;
-    stroke-width: 2;
+    stroke-width: calc(2 * var(--ui-scale));
     stroke-linecap: round;
     stroke-linejoin: round;
 }
@@ -343,8 +354,8 @@ button { font-family: inherit; cursor: pointer; }
 
 /* image buttons (Vor / Zurück / 360° icons: white circle with black glyph) */
 .bar-btn.has-img {
-    width: 44px;
-    height: 44px;
+    width: calc(44px * var(--ui-scale));
+    height: calc(44px * var(--ui-scale));
     border: none;
     border-radius: 50%;
     background: transparent;
@@ -370,14 +381,14 @@ button { font-family: inherit; cursor: pointer; }
     margin-left: auto;
     display: flex;
     align-items: center;
-    gap: 8px;
-    font-size: 13px;
+    gap: calc(8px * var(--ui-scale));
+    font-size: calc(13px * var(--ui-scale));
     font-weight: 700;
     letter-spacing: 0.01em;
     text-transform: uppercase;
 }
-#brand img { width: 26px; height: 26px; display: block; }
-#brand svg { width: 20px; height: 20px; fill: none; stroke: #fff; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+#brand img { width: calc(26px * var(--ui-scale)); height: calc(26px * var(--ui-scale)); display: block; }
+#brand svg { width: calc(20px * var(--ui-scale)); height: calc(20px * var(--ui-scale)); fill: none; stroke: #fff; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 
 /* ---------- hotspots ---------- */
 #hotspot-layer { position: absolute; inset: 0; pointer-events: none; z-index: 4; }
@@ -390,8 +401,8 @@ button { font-family: inherit; cursor: pointer; }
     display: none;
     align-items: center;
     justify-content: center;
-    width: 40px;
-    height: 40px;
+    width: calc(40px * var(--ui-scale));
+    height: calc(40px * var(--ui-scale));
     padding: 0;
     border: none;
     border-radius: 50%;
@@ -406,8 +417,8 @@ button { font-family: inherit; cursor: pointer; }
 .hotspot-btn svg,
 .hotspot-btn img { width: 100%; height: 100%; border-radius: 50%; pointer-events: none; display: block; }
 .hotspot-btn.hotspot-dot {
-    width: 30px;
-    height: 30px;
+    width: calc(30px * var(--ui-scale));
+    height: calc(30px * var(--ui-scale));
     background: #7fd0f8;
     border: 3px solid #fff;
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);

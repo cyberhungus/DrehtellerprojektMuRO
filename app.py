@@ -347,12 +347,6 @@ def list_images():
 def api_final():
     return jsonify({"final": FINAL_MODE})
 
-@app.route('/clickdummy')
-def clickdummy():
-    return send_from_directory(
-        os.path.join(app.static_folder, 'BGBAU', 'clickdummy'),
-        'clickdummy.html')
-
 @app.route('/clickdummy2')
 def clickdummy2():
     return send_from_directory(
@@ -388,10 +382,10 @@ def bgbau_mirror(path):
 
 
 # ---- Website mirroring ----
-# Downloads a page plus its CSS/images/fonts to static/mirrors/<name>/ and rewrites
+# Downloads a page plus its CSS/images/fonts to static/BGBAU/mirrors/<name>/ and rewrites
 # all references to local copies, so it can be shown in an <iframe> from our own
 # origin (no X-Frame-Options / CSP frame-ancestors problems, works offline).
-MIRROR_DIR = os.path.join(app.root_path, 'static', 'mirrors')
+MIRROR_DIR = os.path.join(app.root_path, 'static', 'BGBAU', 'mirrors')
 MIRROR_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36'
 }
@@ -443,6 +437,11 @@ MIRROR_SITES = [
         "name": "bim-safety-check",
         "url": "https://www.bgbau.de/themen/sicherheit-und-gesundheit/arbeitsschutz-organisieren/bim-safety-check",
         "keep_scripts": False,   # set True if the page needs its JavaScript
+    },
+    {
+        "name": "bim-fall-check",
+        "url": "https://cute-chaja-7c32c0.netlify.app/",
+        "keep_scripts": True,   # the page is a self-unpacking JS bundle ("Unpacking...") - needs its script to render
     },
 ]
 

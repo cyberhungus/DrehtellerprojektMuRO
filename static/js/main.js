@@ -81,7 +81,7 @@ let websiteFrameEl = null;                    // the iframe currently shown
 const websiteFrames = new Map();             // url -> iframe (all kept loaded, see preloadWebsites)
 let websiteBtnEl = null;
 let clickDummyBtnEl = null;
-let clickDummyUrl = null;                    // set per step: Absturz -> /clickdummy, Gefahren -> /clickdummy2
+let clickDummyUrl = null;                    // set per step: Absturz -> /mirror/bim-fall-check/, Gefahren -> /clickdummy2
 
 // Serial-connection warning badge (top right of the stage), polled from /api/state (see Python's
 // debug_state["serial_connected"]). SERIAL_POLL_MS: how often we check; a missed/failed poll is
@@ -173,9 +173,16 @@ const RESET_GROUPS = {
     lighting:  {label: 'Lighting (lights, shadows)',       keys: ['key', 'fill', 'sun2', 'shadows', 'shadowCast', 'locks', 'lightsRev']},
     materials: {label: 'Materials (colours, groups, sky, ground)', keys: ['gf', 'gfPopup', 'colorAssign', 'env']},
     turntable: {label: 'Turntable (offset)',               keys: ['encoderOffset']},
+    display:   {label: 'Display (UI scale)',               keys: ['uiScale']},
 };
-const resetSel = {camera: true, lighting: true, materials: true, turntable: true};
+const resetSel = {camera: true, lighting: true, materials: true, turntable: true, display: true};
 const debugCam = {azimuth: 0, elevation: 0, distance: 10};
+// Global UI scale multiplier: drives the --ui-scale CSS custom property, which (via
+// calc() in style.css) scales the header/footer height + logos, the top-right step menu,
+// the bottom-bar buttons/icons/spacing, the hotspot danger/info icons, and (together with the
+// html font-size it also sets) every rem/em-based font size in those elements. The info-box
+// (Schutzmaßnahmen / Gefahrstoffe popup) width is scaled the same way — see initInfoBox().
+let uiScale = 1;
 const debugMove = {speed: 5};                // fly speed (scene units / second)
 const moveKeys = new Set();                  // currently held fly-keys
 const _mFwd = new THREE.Vector3();
@@ -1091,12 +1098,12 @@ function onStepChange(step) {
 
 // The click-dummy button is only visible in the Absturz and Gefahren sections.
 // Absturz: every step whose active main button is 'absturz' or that shows the category
-// menu (subButtons) -> /clickdummy.  Gefahren: active main button 'gefahr' -> /clickdummy2.
+// menu (subButtons) -> /mirror/bim-fall-check/.  Gefahren: active main button 'gefahr' -> /clickdummy2.
 function updateClickDummyButton(step) {
     if (!clickDummyBtnEl) return;
     let url = null;
     if (step.active === 'gefahr') url = '/clickdummy2';
-    else if (step.active === 'absturz' || (step.subButtons ?? []).length) url = '/clickdummy';
+    else if (step.active === 'absturz' || (step.subButtons ?? []).length) url = '/mirror/bim-fall-check/';
     clickDummyUrl = url;
     clickDummyBtnEl.style.display = url ? '' : 'none';
 }
@@ -1573,7 +1580,10 @@ function initInfoBox() {
     if (getComputedStyle(stageEl).position === 'static') stageEl.style.position = 'relative';
     infoBoxEl = document.createElement('aside');
     infoBoxEl.id = 'info-box';
-    infoBoxEl.style.width = `${CONFIG.infoBox?.width ?? 360}px`;
+    // calc(...  * var(--ui-scale)) so the popup width (and, via the % image rule in
+    // style.css, its image size) follows the debug-panel "UI Scale" slider live, with no
+    // need to re-set this whenever the slider changes.
+    infoBoxEl.style.width = `calc(${CONFIG.infoBox?.width ?? 360}px * var(--ui-scale))`;
     stageEl.appendChild(infoBoxEl);
 }
 
@@ -1769,7 +1779,7 @@ function getWebsiteFrame(url) {
 // Loads every page the overlay can show while the loading screen is up (max. `timeoutMs`, so an
 // unreachable page can never block the start). The overlay is laid out but invisible meanwhile,
 // so pages that measure their size on load get the real one.
-async function preloadWebsites(urls = [WEBSITE_URL, '/clickdummy', '/clickdummy2'], timeoutMs = 8000) {
+async function preloadWebsites(urls = [WEBSITE_URL, '/mirror/bim-fall-check/', '/clickdummy2'], timeoutMs = 8000) {
     const t0 = performance.now();
     websiteOverlayEl.classList.add('preloading');
     const frames = urls.map(getWebsiteFrame);
@@ -2048,6 +2058,14 @@ function initDebugState() {
     if (saved) applyState(saved);
 }
 
+// Sets the --ui-scale CSS custom property (see style.css) that scales the 2D chrome:
+// header/footer + logos, the top-right step menu, the bottom-bar buttons/icons/spacing,
+// the hotspot danger/info icons, the info-box popup width, and every font size in them.
+function applyUiScale(v) {
+    uiScale = THREE.MathUtils.clamp(Number(v) || 1, 0.5, 2);
+    document.documentElement.style.setProperty('--ui-scale', String(uiScale));
+}
+
 // ---- Persistence ---------------------------------------------------------
 
 function getState() {
@@ -2096,6 +2114,7 @@ function getState() {
         shadowCast: {key: keyLight.castShadow, fill: fillLight.castShadow, sun2: sun2Light.castShadow},
         locks: {...lightLocks},
         env: {...envColors},
+        uiScale,
     };
 }
 
@@ -2174,6 +2193,7 @@ function applyState(state) {
         Object.assign(envColors, state.env);
         applyEnvColors();
     }
+    if (typeof state.uiScale === 'number') applyUiScale(state.uiScale);
     refreshDebugRows();
     refreshOpenInfoBox();
 }
@@ -2548,6 +2568,19 @@ function buildDebugPanel() {
     title.textContent = 'Debug  (press D to hide)';
     title.style.cssText = 'font-weight: bold; margin-bottom: 6px; color: #fff;';
     debugPanel.appendChild(title);
+
+    // ---- Display (2D UI chrome) ----
+    debugPanel.appendChild(section('Display'));
+    debugPanel.appendChild(slider('UI Scale', 0.5, 2, 0.05,
+        () => uiScale,
+        (v) => applyUiScale(v)));
+    debugPanel.appendChild(hint('Scales header/footer + logos, top-right menu, bottom-bar buttons/icons/spacing, hotspot icons, popup width + image size, and their fonts. (saved)'));
+    debugPanel.appendChild(buttonRow([
+        {label: 'Reset UI Scale', onClick: () => { applyUiScale(1); refreshDebugRows(); scheduleSave(); }},
+    ]));
+
+    // ---- Encoder zero calibration (Python-side, affects the raw sensor reading itself) ----
+    debugPanel.appendChild(calibrateZeroButton());
 
     // ---- Camera ----
     debugPanel.appendChild(section('Camera'));
@@ -2935,6 +2968,57 @@ function colorRow(label, getHex, onChange) {
 
     debugColors.push({input, val, getHex});
     return row;
+}
+
+// Large button: tells Python to set its angle_offset so the encoder's CURRENT
+// physical position reads as 0° (POST /api/settings {calibrate_zero: true}).
+// This is the hardware/serial zero point, separate from the client-side
+// "Offset °" slider below (which only nudges the already-received value).
+function calibrateZeroButton() {
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'margin: 2px 0 8px;';
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = '⟲ Set current position as zero';
+    btn.style.cssText =
+        'display: block; width: 100%; padding: 14px 8px; margin-bottom: 4px; ' +
+        'background: #2a5; color: #fff; border: 1px solid #3c7; border-radius: 5px; ' +
+        'cursor: pointer; font: inherit; font-size: 13px; font-weight: bold;';
+
+    const status = document.createElement('div');
+    status.style.cssText = 'font-size: 10px; color: #888; min-height: 12px;';
+
+    btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        status.textContent = 'calibrating…';
+        status.style.color = '#888';
+        try {
+            const res = await fetch('/api/settings', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({calibrate_zero: true}),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (res.ok) {
+                status.textContent = `done – angle_offset = ${Number(data.angle_offset).toFixed(1)}°`;
+                status.style.color = '#7c7';
+            } else {
+                status.textContent = data.error || `failed (HTTP ${res.status})`;
+                status.style.color = '#e66';
+            }
+        } catch (err) {
+            status.textContent = `request failed: ${err.message}`;
+            status.style.color = '#e66';
+        } finally {
+            btn.disabled = false;
+        }
+    });
+
+    wrap.appendChild(btn);
+    wrap.appendChild(status);
+    wrap.appendChild(hint('Sets Python\'s angle_offset from the live sensor reading (/api/settings). Needs a connected, reporting encoder.'));
+    return wrap;
 }
 
 function syncButton() {
