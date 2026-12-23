@@ -1,5 +1,5 @@
 @echo off
-title DO-Exponat-Software
+title BGB-Exponat-Software
 
 :: Change to the directory where this batch file resides
 cd /d "%~dp0"
